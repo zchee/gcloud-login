@@ -72,6 +72,12 @@ type Config struct {
 	// login, whichever of the two read it. A tab closed after it reached
 	// gcloud's page but before any read saw it there still counts as lost.
 	Reached *atomic.Bool
+	// Headless says that the browser has no window, so that nobody can act
+	// in the tab. Every hand-over then ends Run at once, and so does the
+	// password page when the driver did not submit the password there. Other
+	// sign-in challenges are still waited for, since one answered outside the
+	// browser, such as a prompt on a phone, moves the page on by itself.
+	Headless bool
 	// Password, when not empty, is the account password that the driver types
 	// once on the password page, under the conditions that Run states. The
 	// driver drops its own reference at that attempt, whatever its outcome.
@@ -177,6 +183,12 @@ func (d *Driver) Run(ctx context.Context) Result {
 		// waitSaid is true once the human was told to act on the current run
 		// of sign-in challenge ticks.
 		waitSaid bool
+		// pressPending is true in a headless Chrome once the tab stayed on the
+		// page of an acknowledged click for NoChangeAfter, until the tab
+		// shows another page. The page may still move on by itself, and
+		// nobody else acts in the tab, so it is not a hand-over: the driver
+		// says so once and goes on reading the tab.
+		pressPending bool
 		// afterAccount is true while every tick since this run's
 		// acknowledged press on the account row is one that afterTick keeps.
 		afterAccount bool
@@ -234,7 +246,7 @@ func (d *Driver) Run(ctx context.Context) Result {
 		now := time.Now()
 		if key := u.Host + u.EscapedPath(); key != last || st != lastState {
 			d.cfg.Say("page: %s (%s)", st, hp)
-			last, since, stuckSaid = key, now, false
+			last, since, stuckSaid, pressPending = key, now, false, false
 		}
 		if clickedDoc != nil && !sameDoc(clickedDoc, u) {
 			clickedDoc = nil
@@ -258,7 +270,7 @@ func (d *Driver) Run(ctx context.Context) Result {
 				submitted = nil
 			case now.Sub(submittedAt) >= d.cfg.NoChangeAfter:
 				d.front(ctx)
-				d.cfg.Say("password: typed, but the page did not move on; finish in the browser")
+				d.cfg.Say("password: typed, but the page did not move on%s", d.finish())
 				d.res.HandedOver = true
 				submitted, waitSaid = nil, true
 			}
@@ -277,9 +289,21 @@ func (d *Driver) Run(ctx context.Context) Result {
 					waitSaid = true
 				}
 			}
-			if !waitSaid && submitted == nil {
+			switch {
+			case submitted != nil:
+			case d.cfg.Headless && d.res.HandedOver:
+				// The hand-over already said that the login stops; Run
+				// returns at the end of this tick.
+			case d.cfg.Headless && u.EscapedPath() == PasswordPath:
+				d.cfg.Say("password page%s", d.finish())
+				d.res.HandedOver = true
+			case !waitSaid:
 				d.front(ctx)
-				d.cfg.Say("waiting for you in Chrome: sign-in challenge")
+				if d.cfg.Headless {
+					d.cfg.Say("waiting for you: sign-in challenge; Chrome runs headless, so only a challenge answered outside the browser, such as a prompt on your phone, can finish; otherwise press Ctrl-C and rerun with --headless=false")
+				} else {
+					d.cfg.Say("waiting for you in Chrome: sign-in challenge")
+				}
 				d.res.WaitedForHuman = true
 				waitSaid = true
 			}
@@ -294,20 +318,35 @@ func (d *Driver) Run(ctx context.Context) Result {
 						afterAccount = true
 					}
 				}
+			case clickedDoc != nil && time.Since(clickedAt) >= d.cfg.NoChangeAfter && d.cfg.Headless:
+				if !pressPending {
+					d.cfg.Say("no change after the click; Chrome runs headless, so the tool waits for the page to move on by itself: if it does not, press Ctrl-C and rerun with --headless=false")
+					pressPending = true
+				}
 			case clickedDoc != nil && time.Since(clickedAt) >= d.cfg.NoChangeAfter:
 				d.front(ctx)
-				d.cfg.Say("no change after the click; finish in the browser")
+				d.cfg.Say("no change after the click%s", d.finish())
+				d.res.HandedOver = true
+			case d.cfg.Headless && clickedDoc == nil && !stuckSaid && now.Sub(since) >= d.cfg.StuckAfter:
+				// The tab came back to a page that was clicked once in this
+				// run. It is not clicked again; with a window the human may
+				// act there, and without one nobody can.
+				d.cfg.Say("%s again after its click%s", st, d.finish())
+				stuckSaid = true
 				d.res.HandedOver = true
 			}
 		case StateOther:
 			if !d.res.HandedOver && !stuckSaid && now.Sub(since) >= d.cfg.StuckAfter {
 				d.front(ctx)
-				d.cfg.Say("stopped at %s; finish in the browser", hp)
+				d.cfg.Say("stopped at %s%s", hp, d.finish())
 				stuckSaid = true
 				d.res.HandedOver = true
 			}
 		}
 		lastState = st
+		if d.cfg.Headless && d.res.HandedOver {
+			return d.res
+		}
 		if sleep(ctx, d.cfg.PollInterval) != nil {
 			continue
 		}
@@ -422,6 +461,16 @@ func (d *Driver) final() *url.URL {
 	return u
 }
 
+// finish ends the line that hands the tab to the human: it says where to go
+// on, which is the browser window, or, in a headless Chrome, that the login
+// stops and how to run it with a window.
+func (d *Driver) finish() string {
+	if d.cfg.Headless {
+		return "; Chrome runs headless, so this cannot be finished in the browser: rerun with --headless=false"
+	}
+	return "; finish in the browser"
+}
+
 // front brings the tab to the front; a failure is reported and otherwise
 // ignored, because the human can still find the tab.
 func (d *Driver) front(ctx context.Context) {
@@ -443,7 +492,7 @@ func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 	c := d.guardedClick(ctx, kind, sel, false, before)
 	if !c.sent {
 		if c.refused != "" {
-			d.cfg.Say("%s: not clicking: %s; finish in the browser", kind, c.refused)
+			d.cfg.Say("%s: not clicking: %s%s", kind, c.refused, d.finish())
 			d.res.HandedOver = true
 		}
 		return false
@@ -611,9 +660,9 @@ func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool,
 	case interrupted(perr):
 		d.cfg.Say("%s: press outcome unknown, interrupted during dispatch", kind)
 	case perr != nil:
-		d.cfg.Say("%s: dispatching the press failed%s; finish in the browser", kind, diag.Describe(perr))
+		d.cfg.Say("%s: dispatching the press failed%s%s", kind, diag.Describe(perr), d.finish())
 	case rerr != nil:
-		d.cfg.Say("%s: press sent, dispatching the release failed%s; finish in the browser", kind, diag.Describe(rerr))
+		d.cfg.Say("%s: press sent, dispatching the release failed%s%s", kind, diag.Describe(rerr), d.finish())
 	default:
 		d.cfg.Say("%s: clicked", kind)
 	}
@@ -756,12 +805,12 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case interrupted(err):
 		return stop("password: typing outcome unknown, interrupted during dispatch")
 	case err != nil:
-		return stop("password: typing failed%s; finish in the browser", diag.Describe(err))
+		return stop("password: typing failed%s%s", diag.Describe(err), d.finish())
 	}
 	d.res.PasswordTyped = true
 	const (
 		ended     = "password: typed; the run ended before Enter was sent"
-		frameGone = "password: typed, but the main frame is no longer the password page of the sign-in origin; no Enter sent; finish in the browser"
+		frameGone = "password: typed, but the main frame is no longer the password page of the sign-in origin; no Enter sent%s"
 	)
 
 	same, err = d.passwordFrame(ctx, loader)
@@ -769,9 +818,9 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case ctx.Err() != nil:
 		return stop(ended)
 	case err != nil:
-		return stop("password: typed, but the main frame cannot be read%s; no Enter sent; finish in the browser", diag.Describe(err))
+		return stop("password: typed, but the main frame cannot be read%s; no Enter sent%s", diag.Describe(err), d.finish())
 	case !same:
-		return stop(frameGone)
+		return stop(frameGone, d.finish())
 	}
 	// Only the length goes into the page, and only a boolean comes back. The
 	// world the check ran in must still belong to the document read above: a
@@ -782,11 +831,11 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case ctx.Err() != nil:
 		return stop(ended)
 	case err != nil:
-		return stop("password: typed, but the field cannot be checked%s; no Enter sent; finish in the browser", diag.Describe(err))
+		return stop("password: typed, but the field cannot be checked%s; no Enter sent%s", diag.Describe(err), d.finish())
 	case d.world.loader != loader:
-		return stop(frameGone)
+		return stop(frameGone, d.finish())
 	case !took:
-		return stop("password: the field did not take the typed text; no Enter sent; finish in the browser")
+		return stop("password: the field did not take the typed text; no Enter sent%s", d.finish())
 	}
 	// The press is attempted only while the run lasts. This is the last check
 	// of the run's end before it, and it comes before the deadline check, so
@@ -798,7 +847,7 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 		return stop(ended)
 	}
 	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
-		return stop("password: typed, but too close to the overall deadline to send Enter; finish in the browser")
+		return stop("password: typed, but too close to the overall deadline to send Enter%s", d.finish())
 	}
 
 	kctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
@@ -815,9 +864,9 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case interrupted(kerr):
 		return stop("password: typed, Enter outcome unknown, interrupted during dispatch")
 	case kerr != nil:
-		return stop("password: typed, sending Enter failed%s; finish in the browser", diag.Describe(kerr))
+		return stop("password: typed, sending Enter failed%s%s", diag.Describe(kerr), d.finish())
 	case uerr != nil:
-		return stop("password: typed, Enter sent, releasing the key failed%s; finish in the browser", diag.Describe(uerr))
+		return stop("password: typed, Enter sent, releasing the key failed%s%s", diag.Describe(uerr), d.finish())
 	}
 	d.cfg.Say("password: typed and submitted")
 	return passwordSubmitted

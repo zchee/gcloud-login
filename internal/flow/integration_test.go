@@ -137,8 +137,10 @@ func newFixture(t *testing.T, afterChooser, chooser string) *fixture {
 			http.Redirect(w, r, "/v3/signin/accountchooser?state="+itCanary+"#"+itCanary, http.StatusFound)
 		case ChooserPath:
 			_, _ = fmt.Fprint(w, chooserPage(chooser, afterChooser+"?state="+itCanary, consent))
-		case "/v3/signin/challenge/pwd":
+		case "/v3/signin/challenge/pwd", phonePath:
 			_, _ = fmt.Fprint(w, challengePage(consent))
+		case backPath:
+			_, _ = fmt.Fprint(w, challengePage(ChooserPath+"?state="+itCanary))
 		case holdPath:
 			_, _ = fmt.Fprint(w, "<!doctype html><title>somewhere else</title>"+pollScript(consent))
 		case ConsentPath:
@@ -321,13 +323,24 @@ func handOverThenConsent(notice ...string) scenario {
 	}
 }
 
+// phonePath stands in for a sign-in challenge that is answered outside the
+// browser, such as the prompt on a phone.
+const phonePath = "/v3/signin/challenge/dp"
+
+// backPath stands in for a sign-in challenge that, once answered, leads back
+// to the account chooser.
+const backPath = "/v3/signin/challenge/back"
+
 func TestDriverAgainstChrome(t *testing.T) {
 	c := chrometest.Start(t, 0)
 	bctx := connect(t, c)
 
+	const headlessEnd = "; Chrome runs headless, so this cannot be finished in the browser: rerun with --headless=false"
 	tests := map[string]struct {
 		afterChooser string
 		chooser      string
+		// headless runs the driver as for a Chrome without a window.
+		headless     bool
 		run          scenario
 		wantRequests []string
 		wantHits     int
@@ -398,6 +411,75 @@ func TestDriverAgainstChrome(t *testing.T) {
 			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath},
 			want:         Result{AccountClicked: true, HandedOver: true},
 		},
+		"success: headless, a slow redirect after Allow is waited for and is no hand-over": {
+			afterChooser: ConsentPath,
+			headless:     true,
+			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
+				waitLine(t, out, 10*time.Second, "no change after the click; Chrome runs headless, so the tool waits for the page to move on by itself")
+				// Several polls of the driver pass on the consent page.
+				time.Sleep(2 * time.Second)
+				f.releaseRedirect()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, Done: true},
+			wantLines:    []string{"account row: clicked", "allow button: clicked"},
+		},
+		"error: headless, the driver returns by itself when it stops on a page it does not know": {
+			afterChooser: ConsentPath + "x",
+			headless:     true,
+			run: func(t *testing.T, _ *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitLine(t, out, 30*time.Second, "stopped at ", headlessEnd)
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath + "x"},
+			want:         Result{AccountClicked: true, HandedOver: true},
+		},
+		"error: headless, a refused click ends the driver": {
+			chooser:  chooserNoRow,
+			headless: true,
+			run: func(*testing.T, *fixture, *lockedBuffer, context.Context, target.ID, func() (Result, time.Duration)) {
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath},
+			want:         Result{HandedOver: true},
+			wantLines:    []string{"account row: not clicking: 1 element(s) matched, 0 visible; need exactly one visible" + headlessEnd},
+		},
+		"error: headless, the password page without a password ends the driver": {
+			afterChooser: "/v3/signin/challenge/pwd",
+			headless:     true,
+			run: func(*testing.T, *fixture, *lockedBuffer, context.Context, target.ID, func() (Result, time.Duration)) {
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, "/v3/signin/challenge/pwd"},
+			want:         Result{AccountClicked: true, HandedOver: true},
+			wantLines:    []string{"account row: clicked", "password page" + headlessEnd},
+		},
+		"success: headless, a challenge answered outside the browser is waited for, then Allow is clicked": {
+			afterChooser: phonePath,
+			headless:     true,
+			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitLine(t, out, 30*time.Second, "waiting for you: sign-in challenge; Chrome runs headless")
+				// Several polls of the driver pass on the challenge page.
+				time.Sleep(2 * time.Second)
+				f.proceedNow()
+				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
+				f.releaseRedirect()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, phonePath, ConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, WaitedForHuman: true, Done: true},
+			wantLines:    []string{"account row: clicked", "allow button: clicked"},
+		},
+		"error: headless, a chooser that comes back after its click is not clicked again and ends the driver": {
+			afterChooser: backPath,
+			headless:     true,
+			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitLine(t, out, 30*time.Second, "waiting for you: sign-in challenge; Chrome runs headless")
+				f.proceedNow()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, backPath, ChooserPath},
+			want:         Result{AccountClicked: true, WaitedForHuman: true, HandedOver: true},
+			wantLines:    []string{"chooser again after its click" + headlessEnd},
+		},
 		"error: the tab closed by the human ends the driver as a lost tab": {
 			afterChooser: "/v3/signin/challenge/pwd",
 			run: func(t *testing.T, _ *fixture, out *lockedBuffer, bctx context.Context, id target.ID, _ func() (Result, time.Duration)) {
@@ -445,6 +527,7 @@ func TestDriverAgainstChrome(t *testing.T) {
 				Account:       itAccount,
 				Say:           say,
 				Reached:       &reached,
+				Headless:      tt.headless,
 				StuckAfter:    time.Second,
 				NoChangeAfter: time.Second,
 				SettleTimeout: time.Second,
