@@ -526,7 +526,7 @@ func TestRunPasswordEnvChildren(t *testing.T) {
 		},
 		"success: the flag in its place, with other flags of run before and after it and gcloud's arguments after --": {
 			flag:     true,
-			args:     []string{"--login-hint", "--password-env", secretEnv, "--keep-chrome", "--timeout", "60s", "--", "auth", "login", "--update-adc", "--verbosity=info"},
+			args:     []string{"--login-hint", "--password-env", secretEnv, "--headless=false", "--keep-chrome", "--timeout", "60s", "--", "auth", "login", "--update-adc", "--verbosity=info"},
 			want:     []childRecord{{Role: "account"}, {Role: "chrome"}, {Role: "gcloud"}},
 			wantArgs: "auth login --update-adc --verbosity=info",
 		},
@@ -769,16 +769,31 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
+	recordsWithout := []childRecord{
+		{Role: "account", NameInEnv: true, CanaryInEnv: true},
+		{Role: "gcloud", NameInEnv: true, CanaryInEnv: true},
+		{Role: "open", NameInEnv: true, CanaryInEnv: true},
+	}
 	tests := map[string]struct {
-		flag         bool
+		flag bool
+		// window makes the run treat the started Chrome as one with a window.
+		window bool
+		// wait is the line, besides the one that says the login reached
+		// gcloud, that ends the wait for the driver.
+		wait     string
+		wantCode int
+		// wantMentions is how many output lines mention the password
+		// without the flag.
+		wantMentions int
 		wantLines    []string
 		wantRecords  []childRecord
 		wantSubmits  []bool
 		wantCanaries int
 		wantEvents   []string
 	}{
-		"success: with the flag the run types the password into the Chrome it started": {
+		"success: with the flag the run types the password into the headless Chrome it started": {
 			flag: true,
+			wait: "waiting for you in Chrome: sign-in challenge",
 			wantLines: []string{
 				"password field: clicked",
 				"password: typed and submitted",
@@ -792,19 +807,34 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			wantEvents:   []string{"input insertText", "keydown Enter", "keyup Enter"},
 		},
 		"success: without the flag nothing is typed, although the variable holds the password": {
+			window:       true,
+			wait:         "waiting for you in Chrome: sign-in challenge",
+			wantMentions: 1,
 			wantLines: []string{
 				"waiting for you in Chrome: sign-in challenge",
 				"account click: yes; password typed: no; allow click: no; waited for you: yes; handed to you: no; chrome: started and closed",
 			},
-			wantRecords: []childRecord{
-				{Role: "account", NameInEnv: true, CanaryInEnv: true},
-				{Role: "gcloud", NameInEnv: true, CanaryInEnv: true},
-				{Role: "open", NameInEnv: true, CanaryInEnv: true},
+			wantRecords: recordsWithout,
+		},
+		"error: without the flag a headless run stops at the password page and stops gcloud": {
+			wait:         headlessAbortLine,
+			wantCode:     exitFail,
+			wantMentions: 2,
+			wantLines: []string{
+				"password page; Chrome runs headless, so this cannot be finished in the browser: rerun with --headless=false",
+				headlessAbortLine,
+				"account click: yes; password typed: no; allow click: no; waited for you: no; handed to you: yes; chrome: started and closed",
 			},
+			wantRecords: recordsWithout,
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			mode := "headless"
+			if tt.window {
+				withWindow(t)
+				mode = "with a window"
+			}
 			port := redirectPort(t)
 			site := newPasswordSite(t, port)
 			binary, profile := site.chromeForRun(t)
@@ -825,7 +855,7 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			out, finish := startRun(t, args)
 			// Either line ends the wait, so that a run that should have waited
 			// for the human but typed fails on what the page received.
-			waitEither(t, out, 60*time.Second, "the login reached gcloud; the driver stops", "waiting for you in Chrome: sign-in challenge")
+			waitEither(t, out, 60*time.Second, "the login reached gcloud; the driver stops", tt.wait)
 			if !tt.flag {
 				// Several polls of the driver pass on the password page.
 				time.Sleep(time.Second)
@@ -833,16 +863,16 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			code := finish()
 			output := out.String()
 			t.Logf("output:\n%s", redacted(output))
-			if code != 0 {
-				t.Errorf("exit code = %d, want gcloud's 0", code)
+			if code != tt.wantCode {
+				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
 			}
-			for _, want := range append([]string{fmt.Sprintf("started the dedicated Chrome on port %d", chromePort)}, tt.wantLines...) {
+			for _, want := range append([]string{fmt.Sprintf("started the dedicated Chrome on port %d (%s)", chromePort, mode)}, tt.wantLines...) {
 				if !strings.Contains(output, diag.Prefix+want+"\n") {
 					t.Errorf("output lacks the line %q", diag.Prefix+want)
 				}
 			}
-			if !tt.flag && strings.Count(output, "password") != 1 {
-				t.Errorf("output without the flag mentions the password outside the summary")
+			if got := strings.Count(output, "password"); !tt.flag && got != tt.wantMentions {
+				t.Errorf("output without the flag mentions the password %d time(s), want %d", got, tt.wantMentions)
 			}
 			if got, err := os.ReadFile(report); err != nil || string(got) != "opened=true\n" {
 				t.Errorf("stand-in gcloud report = %q, %v; want the open side run", got, err)
@@ -889,6 +919,7 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 // password at once, says why, and the page receives nothing, while the rest
 // of the run goes on as without the flag.
 func TestRunPasswordAlreadyRunningChrome(t *testing.T) {
+	withWindow(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -917,7 +948,7 @@ func TestRunPasswordAlreadyRunningChrome(t *testing.T) {
 		t.Errorf("exit code = %d, want gcloud's 0", code)
 	}
 	for _, want := range []string{
-		fmt.Sprintf("using the dedicated Chrome that runs on port %d", c.Port),
+		fmt.Sprintf("using the dedicated Chrome that runs on port %d (with a window)", c.Port),
 		"password: not typed: Chrome was already running; the password is typed only into a Chrome this run started",
 		"account row: clicked",
 		"waiting for you in Chrome: sign-in challenge",

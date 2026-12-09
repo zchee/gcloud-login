@@ -342,12 +342,13 @@ func TestUsageErrors(t *testing.T) {
 	tests := map[string]struct {
 		args []string
 	}{
-		"error: no subcommand":                 {args: nil},
-		"error: unknown subcommand":            {args: []string{"login"}},
-		"error: unknown flag of run":           {args: []string{"run", "--bogus=" + canary}},
-		"error: bad duration":                  {args: []string{"run", "--timeout", canary}},
-		"error: non-positive duration":         {args: []string{"run", "--timeout", "0s"}},
-		"error: --password-env without a name": {args: []string{"run", "--password-env"}},
+		"error: no subcommand":                          {args: nil},
+		"error: unknown subcommand":                     {args: []string{"login"}},
+		"error: unknown flag of run":                    {args: []string{"run", "--bogus=" + canary}},
+		"error: bad duration":                           {args: []string{"run", "--timeout", canary}},
+		"error: non-positive duration":                  {args: []string{"run", "--timeout", "0s"}},
+		"error: --password-env without a name":          {args: []string{"run", "--password-env"}},
+		"error: --keep-chrome without --headless=false": {args: []string{"run", "--keep-chrome"}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -909,7 +910,7 @@ func TestRunWithRunningDedicatedChrome(t *testing.T) {
 			mode:     "bad-url",
 			wantCode: 5,
 			wantLines: []string{
-				fmt.Sprintf("using the dedicated Chrome that runs on port %d", port),
+				fmt.Sprintf("using the dedicated Chrome that runs on port %d (headless)", port),
 				"refused the URL from gcloud: the host is not accounts.google.com; gcloud falls back to the default browser",
 				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; no tab opened",
 			},
@@ -1148,10 +1149,17 @@ func TestChromeStepKeepChrome(t *testing.T) {
 		// quitFirst makes Chrome quit, as from its menu, and waits until the
 		// run has seen its exit, before the Chrome step.
 		quitFirst bool
-		want      outcome
+		// headless says that the started Chrome runs headless, whatever the
+		// flags asked for.
+		headless bool
+		want     outcome
 	}{
 		"success: a Chrome that still runs is kept open": {
 			want: outcome{Note: "started and kept open", Listens: true, Chrome: "running"},
+		},
+		"success: a Chrome that runs headless is closed despite --keep-chrome": {
+			headless: true,
+			want:     outcome{Note: "started and closed", Listens: false, Chrome: "gone"},
 		},
 		"success: a Chrome that has already quit is closed and reaped": {
 			quitFirst: true,
@@ -1170,7 +1178,7 @@ func TestChromeStepKeepChrome(t *testing.T) {
 				}
 			}
 			r := newRun(runConfig{keepChrome: true}, diag.NewPrinter(io.Discard))
-			r.browser = b
+			r.browser, r.headless = b, tt.headless
 			got := outcome{Note: r.chromeStep(0), Chrome: childState(pid)}
 			if c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second); err == nil {
 				got.Listens = true
@@ -1436,7 +1444,18 @@ func executeDirect(t *testing.T, r *run, self string) int {
 // Chrome and a local copy of the sign-in pages. The stand-in gcloud hands its
 // URL over and waits; the test closes the login tab as a human would, and the
 // run must abort the login, whether or not the driver could attach to the tab.
+// withWindow makes the run treat the Chrome in use as one with a window, as
+// with --headless=false and a headed Chrome, for the rest of the test. The
+// test Chrome itself always runs headless.
+func withWindow(t *testing.T) {
+	t.Helper()
+	prev := browserHeadless
+	browserHeadless = func(*chrome.Browser) bool { return false }
+	t.Cleanup(func() { browserHeadless = prev })
+}
+
 func TestRunAbortsWhenTheTabIsClosed(t *testing.T) {
+	withWindow(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -1552,6 +1571,7 @@ func redirectPort(t *testing.T) int {
 // gcloud's listener: that is not an abort, and the run waits for gcloud and
 // takes its exit code.
 func TestRunKeepsWaitingWhenTheDoneTabIsClosed(t *testing.T) {
+	withWindow(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -1608,6 +1628,7 @@ func TestRunKeepsWaitingWhenTheDoneTabIsClosed(t *testing.T) {
 // drives a tab of a Chrome that stopped answering: the signal must reach
 // gcloud at once, not after the DevTools calls in flight gave up.
 func TestRunPassesSIGTERMOnWhileChromeHangs(t *testing.T) {
+	withWindow(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -1688,7 +1709,9 @@ func TestRunOpensNothingAfterGcloudExited(t *testing.T) {
 	}
 	for _, want := range []string{
 		"received the login URL (accounts.google.com/o/oauth2/auth)",
-		tabUnknownLine,
+		// The test Chrome runs headless, so the line sends the user to the
+		// URL that gcloud printed, not to the tab.
+		tabUnknownHeadlessLine,
 		"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; a tab may be open",
 	} {
 		if !strings.Contains(output, diag.Prefix+want+"\n") {

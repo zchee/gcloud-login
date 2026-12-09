@@ -1,6 +1,7 @@
 // Command gcloud-login runs `gcloud auth login --update-adc` and clicks the
 // account row and the consent "Allow" button for the user in a dedicated
-// Chrome, over the Chrome DevTools Protocol. 2-Step Verification pages are
+// Chrome, over the Chrome DevTools Protocol. A Chrome that the program starts
+// runs headless unless --headless=false is given. 2-Step Verification pages are
 // left to the user, and so is the password page unless --password-env names an
 // environment variable that holds the password.
 //
@@ -63,7 +64,8 @@ flags of run:
   --gcloud PATH              gcloud executable (default: gcloud from PATH)
   --timeout DURATION         overall time limit (default: 15m)
   --login-hint               add login_hint=<account> to the authorization URL
-  --keep-chrome              leave a Chrome this run started open
+  --headless                 start Chrome without a window (default: true; --headless=false shows the window)
+  --keep-chrome              leave a Chrome this run started open (needs --headless=false)
   --password-env NAME        type the password held in the environment variable NAME on Google's password page (default: off)`
 
 // Exit codes of the program itself; otherwise it exits with gcloud's code.
@@ -87,6 +89,12 @@ const (
 	// tabUnknownLine is printed when Chrome did not answer the request to
 	// create the tab: the tab may exist, so no other browser is opened.
 	tabUnknownLine = "Chrome did not answer the request to open the login tab; a tab may exist there, so no other browser is opened: finish the login in Chrome, or open the URL gcloud printed"
+	// tabUnknownHeadlessLine is tabUnknownLine for a headless Chrome, whose
+	// tab nobody can see.
+	tabUnknownHeadlessLine = "Chrome did not answer the request to open the login tab; a tab may exist there, so no other browser is opened: Chrome runs headless, so open the URL gcloud printed in a browser yourself"
+	// headlessAbortLine is printed when the login needs the human in a
+	// headless Chrome, which has no window to act in.
+	headlessAbortLine = "the login needs you in the browser, but Chrome runs headless; login aborted: rerun with --headless=false"
 )
 
 var defaultGcloudArgs = []string{"auth", "login", "--update-adc"}
@@ -160,7 +168,10 @@ type runConfig struct {
 	timeout     time.Duration
 	loginHint   bool
 	keepChrome  bool
-	gcloudArgs  []string
+	// headless starts Chrome without a window; it does not change a Chrome
+	// that already runs.
+	headless bool
+	gcloudArgs []string
 	// passwordEnv names the environment variable that holds the password; it
 	// is empty when --password-env is not given.
 	passwordEnv string
@@ -281,6 +292,7 @@ func parseRun(args []string) (runConfig, error) {
 	fs.DurationVar(&cfg.timeout, "timeout", 15*time.Minute, "")
 	fs.BoolVar(&cfg.loginHint, "login-hint", false, "")
 	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
+	fs.BoolVar(&cfg.headless, "headless", true, "")
 	// Every occurrence is counted, so that a repeated flag and one given with
 	// an empty name are refused, whatever the values are, and so that the
 	// count can be compared with the arguments that name the flag.
@@ -302,6 +314,11 @@ func parseRun(args []string) (runConfig, error) {
 	}
 	if cfg.timeout <= 0 {
 		return cfg, errors.New("--timeout must be positive")
+	}
+	if cfg.keepChrome && cfg.headless {
+		// A headless Chrome left running keeps a debug port open on the
+		// signed-in profile, with no window that shows it or quits it.
+		return cfg, errors.New("--keep-chrome needs --headless=false: a headless Chrome left running would keep the debug port of the signed-in profile open with no window")
 	}
 	if home == "" && !filepath.IsAbs(cfg.userDataDir) {
 		return cfg, errors.New("cannot find the home directory; pass --user-data-dir")
@@ -329,6 +346,9 @@ type run struct {
 	// tabLost is true when the run was aborted because the tab or the
 	// browser connection was lost.
 	tabLost bool
+	// headless is true when the Chrome in use runs without a window, as its
+	// command line says; it is unset until prepare found that Chrome.
+	headless bool
 	// reached is set once the tab was seen at gcloud's listener or success
 	// page.
 	reached atomic.Bool
@@ -632,7 +652,7 @@ func (r *run) execute(ctx context.Context, gcloudPath string, signalled func() b
 		stopChild(gcloud, gcloudDone, s)
 	}()
 
-	lost := false
+	lost, stuck := false, false
 wait:
 	for {
 		select {
@@ -645,14 +665,26 @@ wait:
 		case res := <-r.driven:
 			// The driver is done with the tab; gcloud may still be waiting.
 			r.result = res
+			// In a headless Chrome nobody can finish what the driver handed
+			// over, so gcloud is stopped instead of waiting for the timeout.
+			// A hand-over that the end of the run caused is not one: the
+			// end itself (gcloud's exit, a signal, the timeout) decides.
+			if r.headless && res.HandedOver && !res.Done && !r.reached.Load() && wctx.Err() == nil {
+				stuck = true
+				break wait
+			}
 		case <-r.lost:
 			lost = true
 			break wait
 		}
 	}
-	if lost {
+	switch {
+	case lost:
 		r.tabLost = true
 		r.p.Say("the login tab was closed; login aborted")
+		close(abort)
+	case stuck:
+		r.p.Say("%s", headlessAbortLine)
 		close(abort)
 	}
 	wcancel()
@@ -680,7 +712,7 @@ wait:
 
 	code := exitFail
 	switch {
-	case lost:
+	case lost, stuck:
 	case signalled():
 		r.p.Say("interrupted")
 		code = exitInterrupt
@@ -692,7 +724,7 @@ wait:
 		}
 	}
 	gcloudCode := -1
-	if !lost && !signalled() && ctx.Err() == nil {
+	if !lost && !stuck && !signalled() && ctx.Err() == nil {
 		gcloudCode = code
 	}
 	r.summary(r.chromeStep(gcloudCode))
@@ -710,6 +742,11 @@ func (r *run) noteLateLoss() {
 	default:
 	}
 }
+
+// browserHeadless reports whether the Chrome in use has no window, so that
+// nobody can act in its tab. Tests replace it: the Chrome of a test always
+// runs headless, and the run's behaviour with a window is tested on it too.
+var browserHeadless = (*chrome.Browser).Headless
 
 // browserEnv names the variable through which gcloud finds its browser.
 const browserEnv = "BROWSER"
@@ -763,15 +800,26 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		ProfileDirectory: r.cfg.profileDir,
 		Port:             r.cfg.port,
 		Logf:             func(format string) { r.p.Say("chromedp: %s", format) },
+		Headless:         r.cfg.headless,
 	})
 	if err != nil {
 		return fallback("Chrome not used: " + err.Error())
 	}
 	r.browser = b
+	r.headless = browserHeadless(b)
+	mode := "with a window"
+	if r.headless {
+		mode = "headless"
+	}
 	if b.Started() {
-		r.p.Say("started the dedicated Chrome on port %d", r.cfg.port)
+		r.p.Say("started the dedicated Chrome on port %d (%s)", r.cfg.port, mode)
+		if r.cfg.keepChrome && r.headless {
+			// The flags asked for a window, but the executable started a
+			// headless Chrome: a wrapper given as --chrome can add switches.
+			r.p.Say("--keep-chrome ignored: the started Chrome runs headless, so it is closed at the end of the run")
+		}
 	} else {
-		r.p.Say("using the dedicated Chrome that runs on port %d", r.cfg.port)
+		r.p.Say("using the dedicated Chrome that runs on port %d (%s)", r.cfg.port, mode)
 		if r.password != "" {
 			// The password goes only into a Chrome this run started, which
 			// the run knows by its process id. A Chrome that was already
@@ -856,7 +904,11 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 	case err == nil:
 	case !answered:
 		r.tabUnknown = true
-		r.p.Say("%s", tabUnknownLine)
+		if r.headless {
+			r.p.Say("%s", tabUnknownHeadlessLine)
+		} else {
+			r.p.Say("%s", tabUnknownLine)
+		}
 		return
 	case ctx.Err() != nil:
 		r.p.Say("%s", err.Error())
@@ -875,6 +927,7 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 		Account:      r.cfg.account,
 		Say:          r.p.Say,
 		Reached:      &r.reached,
+		Headless:     r.headless,
 	}
 	r.work.Go(func() {
 		if flow.Watch(ctx, bctx, id, cfg) {
@@ -885,6 +938,11 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 	if err != nil {
 		// The tab exists and shows the login; opening the URL elsewhere
 		// would start a second login for the same request.
+		if r.headless {
+			r.p.Say("%s", err.Error())
+			r.driven <- flow.Result{HandedOver: true}
+			return
+		}
 		r.p.Say("%s; finish in the Chrome tab", err.Error())
 		if err := flow.ActivateTab(ctx, bctx, id); err != nil {
 			r.p.Say("%s", err.Error())
@@ -896,6 +954,11 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 	dcfg.Password = password
 	d, err := flow.NewDriver(dcfg, tab)
 	if err != nil {
+		if r.headless {
+			r.p.Say("%s", err.Error())
+			r.driven <- flow.Result{HandedOver: true}
+			return
+		}
 		r.p.Say("%s; finish in the Chrome tab", err.Error())
 		return
 	}
@@ -924,7 +987,7 @@ func (r *run) chromeStep(gcloudCode int) string {
 	switch {
 	case b == nil:
 		return "not used"
-	case b.Started() && r.cfg.keepChrome && !b.Ended():
+	case b.Started() && r.cfg.keepChrome && !b.Ended() && !r.headless:
 		b.Release()
 		return "started and kept open"
 	case b.Started():
@@ -952,9 +1015,18 @@ func (r *run) chromeStep(gcloudCode int) string {
 		return "already running; no tab opened"
 	}
 	if r.tabLost {
+		// A loss can also mean three failed reads of a tab that still
+		// exists; in a headless Chrome nobody would ever close it.
+		if r.headless {
+			if err := b.CloseTab(context.Background(), r.tabID); err != nil {
+				return "already running; the login tab was lost and closing it failed, so it may still be open" + diag.Describe(err)
+			}
+		}
 		return "already running; the login tab was closed"
 	}
-	if gcloudCode == 0 && r.reached.Load() {
+	// A tab of a headless Chrome is closed whatever the outcome: nobody can
+	// see it or use it.
+	if gcloudCode == 0 && r.reached.Load() || r.headless {
 		if err := b.CloseTab(context.Background(), r.tabID); err != nil {
 			return "already running; " + err.Error()
 		}
