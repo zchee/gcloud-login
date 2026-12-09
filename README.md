@@ -4,7 +4,8 @@
 of that login for you: it picks your account on Google's account chooser and
 presses "Allow" on the consent page. It does this in a dedicated Chrome profile
 that is already signed in to your Google account, through the Chrome DevTools
-Protocol.
+Protocol. When you ask for it with `--password-env`, it also types your
+account password on Google's password page.
 
 ## What it automates and what it does not
 
@@ -13,23 +14,34 @@ Automated:
 - starting the dedicated Chrome (or using it when it already runs),
 - opening the login URL that gcloud produces in a new tab of that Chrome,
 - clicking the row of your account on the account chooser,
+- only with `--password-env NAME`: typing the password held in the
+  environment variable `NAME` on Google's password page
+  (`https://accounts.google.com/v3/signin/challenge/pwd`) and submitting it
+  with Enter, once per run, only right after its own click on your account
+  row and only in a Chrome that this run started, as far as `lsof` run as
+  you can tell (see "Typing the password"),
 - clicking "Allow" on the consent page,
 - closing the Chrome it started when gcloud is done.
 
 Not automated, by design:
 
-- typing anything: no password, no code, no key press of any kind,
-- password pages and 2-Step Verification pages (any page under
-  `accounts.google.com/v3/signin/challenge/`): the tool brings the tab to the
-  front, prints `waiting for you in Chrome: sign-in challenge` and waits. After
-  you finish there, it continues with the consent page,
+- typing anything else: no code and no key press other than the one Enter
+  that submits the password. Without `--password-env` the tool types nothing
+  and sends no key at all,
+- 2-Step Verification pages such as the phone approval, and the password page
+  when `--password-env` is not given or the tool did not type there (any page
+  under `accounts.google.com/v3/signin/challenge/`): the tool brings the tab
+  to the front, prints `waiting for you in Chrome: sign-in challenge` and
+  waits. After you finish there, it continues with the consent page. The
+  phone approval stays manual with `--password-env` too,
 - any page it does not recognise: it stops acting and hands the tab to you.
   Once it has handed the tab to you (a page it does not know for 30
   seconds, a click it refused or could not finish, including a press whose
-  release could not be sent, or no change for 15 seconds after a click), it
-  clicks nothing more in that run, not even
-  "Allow" on a consent page that follows. A sign-in challenge is not such a
-  hand-over: after you finish the challenge, it still clicks "Allow",
+  release could not be sent, no change for 15 seconds after a click, or a
+  typed password that it did not submit or that the page did not move on
+  from for 15 seconds), it clicks and types nothing more in that run, not
+  even "Allow" on a consent page that follows. A sign-in challenge is not
+  such a hand-over: after you finish the challenge, it still clicks "Allow",
 - `gcloud auth application-default login` and any other gcloud command that
   you do not pass yourself.
 
@@ -99,6 +111,7 @@ Flags of `run`:
 | `--timeout` | `15m` | time limit for the whole run, including the time you spend on password and 2-Step Verification pages; there is no separate time limit. When it expires, the cleanup still runs: gcloud gets 5 seconds after SIGTERM; at the same time the tool stops working on the tab (a last read of the tab, up to 2 seconds, then leaving the tab, up to 5 seconds when Chrome does not answer) or lets a system-browser launch already under way finish (up to 10 seconds); then a Chrome this run started gets a grace deadline of 10 seconds to close, its helper processes included, before it is killed. These waits add up to about 20 seconds after the limit; dropping the DevTools connection, waiting for a killed Chrome to exit and up to 2 seconds for its killed helper processes come on top of them |
 | `--login-hint` | off | add `login_hint=<account>` to the login URL |
 | `--keep-chrome` | off | leave a Chrome that this run started open |
+| `--password-env` | not passed; no default name | name of the environment variable that holds your account password; the tool types it once on the password page (see "Typing the password"). It takes the variable's name, never the password itself, and must be a flag of `run` on its own, before gcloud's arguments and before `--`. An argument names the flag when, with every full-width character (U+FF01 to U+FF5E) read as its ASCII counterpart, lower-cased and with every character other than the letters a-z and the digits dropped, it contains `passwordenv`: the comparison ignores case and punctuation, so `--Password-Env`, `--password_env` and the two words joined by any other hyphen, such as U+2010, name it too. Each of these stops the run with exit code 2 before anything is started: any argument of `run` that names the flag and is not taken as this flag, with or without `--password-env` on the command line, that is the flag among gcloud's arguments or after `--`, the flag taken as the value of another flag (`--profile-directory --password-env NAME`, which an empty shell variable written without quotes produces), the flag written with a wrong dash, case or separator, a gcloud argument that merely contains the name, such as `--format=--password-env`, and a value of one of `run`'s own flags that contains it, such as a profile directory or an account; a variable whose own name contains the name in any such spelling, such as `PASSWORD_ENV`, which therefore cannot be used with the flag; the flag given more than once; a name other than letters, digits and `_` (not starting with a digit); a name that the run itself uses (`PATH`, `HOME`, `TMPDIR`, `BROWSER`, `GCLOUD_LOGIN_SOCK`); an unset or empty variable; and a value that is not valid UTF-8. When the system refuses to remove the variable from the tool's environment, the run stops with exit code 1, also before anything is started; this is not expected on macOS, where removing a variable does not fail |
 
 Arguments after `--` replace the gcloud arguments, which default to
 `auth login --update-adc`:
@@ -115,11 +128,16 @@ using gives 2, and so does a lock path that is a symbolic link or not a
 regular file. Before it exits the tool prints one summary line, for example:
 
 ```text
-gcloud-login: account click: yes; allow click: yes; waited for you: no; handed to you: no; chrome: started and closed
+gcloud-login: account click: yes; password typed: no; allow click: yes; waited for you: yes; handed to you: no; chrome: started and closed
 ```
 
 `handed to you: yes` means that the tool handed the tab to you during the
-run and clicked nothing after that.
+run and clicked nothing after that. `password typed: yes` means that Chrome
+acknowledged the text the tool inserted into the password field; whether it
+was then submitted, and whether the page moved on, is in the lines above the
+summary (see "When something goes wrong"). `waited for you: yes` means that
+the tool left a sign-in challenge page to you; a password page on which it
+typed and that moved on does not count.
 
 Only one `gcloud-login run` at a time can use a profile directory. The run
 holds an exclusive lock on the file `<user-data-dir>.lock` next to the
@@ -137,6 +155,50 @@ text start with `gcloud-login: `; stdout is gcloud's.
 
 `gcloud-login open URL` is the command gcloud runs as its browser during
 `run`. It is not meant to be run by hand.
+
+### Typing the password
+
+`--password-env NAME` names an environment variable that holds the password
+of the account. There is no default name: pick one, and fill the variable on
+the same command line, so that the password never appears in the command you
+type, in your shell history or on the screen. From a secret manager:
+
+```sh
+GCLOUD_LOGIN_PASSWORD="$(op read 'op://Vault/Item/password')" gcloud-login run --account you@example.com --password-env GCLOUD_LOGIN_PASSWORD
+```
+
+or typed without echo (zsh; in bash use `read -rs -p 'Password: ' GCLOUD_LOGIN_PASSWORD`):
+
+```sh
+read -rs 'GCLOUD_LOGIN_PASSWORD?Password: ' && GCLOUD_LOGIN_PASSWORD="$GCLOUD_LOGIN_PASSWORD" gcloud-login run --account you@example.com --password-env GCLOUD_LOGIN_PASSWORD; unset GCLOUD_LOGIN_PASSWORD
+```
+
+Pass the variable's name, never the password, after `--password-env`: the
+argument shows in the process list. The tool refuses anything that is not a
+plain name and does not print what it refused. Put `--password-env` among the
+tool's own flags, before gcloud's arguments and before `--`: placed later it
+would go to gcloud, and the tool would neither read nor remove the variable,
+so the run refuses it. For the same reason it refuses the flag when another
+flag takes it as its value, and any other argument that contains the flag's
+name in any case and with any separator or none, such as `--Password-Env`,
+a directory called `password_env` or a variable named `PASSWORD_ENV`: give
+the variable a name in which those two words do not stand side by side.
+Fill the variable only on the command line of a run that names it, and
+never `export` it, in a shell profile or elsewhere:
+without `--password-env` the tool leaves the variable alone, and every
+process the run starts, gcloud and Chrome included, inherits it.
+
+The password is typed only into a Chrome that this run started, as far as
+`lsof` run as you can tell: it does not see a process of another local
+account that listens on the loopback address. When the dedicated Chrome is
+already running, the tool says so in a `password: not typed:` line, drops
+the password and leaves the password page to you; quit that Chrome first if
+you want the tool to type.
+
+The phone approval or any other 2-Step Verification step after the password
+is still yours. Whether Google accepts a password typed over the DevTools
+Protocol is something the first real run shows; the lines the tool prints
+tell the possible outcomes apart (see "When something goes wrong").
 
 ## How it works
 
@@ -156,7 +218,10 @@ text start with `gcloud-login: `; stdout is gcloud's.
    DevTools connection. If it is another process at any of these checks (the
    start was absorbed by a running Chrome, or something else took the port),
    `run` sends it nothing, stops only the process it spawned, and falls back
-   as described below. Then it checks the identity the same way.
+   as described below. Then it checks the identity the same way. What these
+   checks say about the process on the port holds only for the listeners
+   that `lsof`, run as you, can list: a process of another local account
+   that listens on the loopback address is not visible to them.
 2. It starts gcloud with `BROWSER` set to `"<this program>" open %s` and the
    path of a private unix socket in `GCLOUD_LOGIN_SOCK`.
 3. gcloud's Python runs `gcloud-login open <url>`, which checks the URL and
@@ -191,15 +256,71 @@ text start with `gcloud-login: `; stdout is gcloud's.
 4. `run` opens the URL in a new tab of the dedicated Chrome and reads the tab's
    URL four times a second. It clicks the account row on
    `/v3/signin/accountchooser` and "Allow" on `/signin/oauth/v3/consent`, each
-   at most once per run, and nothing anywhere else.
-5. A click goes through a fixed sequence: exactly one visible element must
-   match; it is scrolled into view; the mouse moves to its centre; after 100 ms
-   the centre must not have moved by more than 2 pixels; the element (or a
-   child of it) must be the topmost element at that point; the tab must still
-   be the one this run created and show the same host and path; and at least
-   2 seconds must be left before the overall time limit. Only then are the
-   press and the release sent. A click refused at any step is not retried.
-6. When gcloud exits, `run` closes the Chrome it started: it sends
+   at most once per run, and, only with `--password-env`, types on
+   `/v3/signin/challenge/pwd` as step 6 describes; nothing anywhere else.
+5. A click goes through a fixed sequence: the page must finish loading
+   (`document.readyState` is `complete` in a document at the page's address)
+   within 5 seconds, because Chrome drops the ids of a page's elements when
+   the page finishes loading, so the tool looks for the element only
+   afterwards; exactly one visible element must match; it is scrolled into
+   view; the mouse moves to its centre; after 100 ms the centre must not have
+   moved by more than 2 pixels; the element (or a child of it) must be the
+   topmost element at that point; the tab must still be the one this run
+   created and show the same host and path; and at least 2 seconds must be
+   left before the overall time limit. Only then are the press and the
+   release sent. A click refused at any step is not retried.
+6. With `--password-env`, `run` reads the variable once, right after it has
+   parsed its flags, and removes it from its own environment before it starts
+   any process. The account lookup, Chrome, `lsof` and `ps`, gcloud with the
+   `gcloud-login open` that gcloud starts, and `open(1)` all start later and
+   get an environment without it. The run keeps the password only to hand it
+   to the driver of the tab, and only when it started that Chrome itself in
+   step 1: a Chrome that this run started is known by its process id, while
+   one that was already listening is known only by what it reports about
+   itself, and a process that took the port first would receive the
+   password. The process id is checked with `lsof` run as you, which does not
+   see a listener of another local account on the loopback address. The
+   driver makes one attempt per run, on the first check that
+   sees the tab at exactly `accounts.google.com` and
+   `/v3/signin/challenge/pwd`, and types only when all of these hold:
+   - the tab is the one this run created, and the tool has not handed it to
+     you;
+   - this run's click on your account row directly preceded the page: every
+     check from the acknowledged click up to the password page saw the
+     chooser it clicked, which the tab had not left, or a page that is
+     between two documents or on `accounts.google.com` and is neither a
+     challenge page nor the consent page. A foreign host, another challenge
+     page, the consent page, the chooser again after the tab left it, a
+     check that could not read the tab, or a hand-over in between means no
+     typing;
+   - the page has exactly one visible `input[type="password"]` that is
+     neither disabled (by its own attribute or by a disabled `fieldset`) nor
+     read-only, and the click on it passes the sequence of step 5, including
+     the hit test and the 2-second margin;
+   - after that click the tab still shows the same page; the field has the
+     focus, is neither disabled nor read-only, and is empty; the main frame
+     that Chrome reports (`Page.getFrameTree`) has the security origin
+     `https://accounts.google.com` and exactly the path
+     `/v3/signin/challenge/pwd`, in the same document in which the field was
+     checked; and 2 seconds are still left.
+
+   Then it inserts the password with one `Input.insertText` command. Before
+   the Enter it checks the main frame again in the same way; checks in its
+   isolated world that the field still has the focus, is neither disabled nor
+   read-only and holds as many characters (UTF-16 code units) as the
+   password, without reading the value out of the page; and checks that 2
+   seconds are still left. Only then does it send one Enter (key down and key
+   up) to the tab. It looks for no "Next" button and sends no other key. If
+   any condition before the insertion fails, it types nothing, says why and
+   waits for you on the page as without the flag; a refused click on the
+   field is not a hand-over. If a check after the insertion fails, it sends
+   no Enter and hands the tab to you. The attempt is used up either way.
+   After the Enter, if
+   the tab leaves the password page within 15 seconds, the run goes on as
+   without the flag: another challenge page, such as the phone approval,
+   waits for you, and the consent page gets its "Allow" click. If the tab is
+   still on the password page after 15 seconds, the tool hands the tab to you.
+7. When gcloud exits, `run` closes the Chrome it started: it sends
    `Browser.close` on a DevTools connection of its own, or SIGTERM when that
    command cannot be sent or Chrome refuses it. Before the command it checks
    with `lsof` that the process it started still listens on the debug port.
@@ -294,15 +415,169 @@ text start with `gcloud-login: `; stdout is gcloud's.
   started with `Browser.close`. It leaves the tab open, and closes Chrome
   only if this run started it.
 
+A click the tool refuses on the chooser or the consent page prints why and
+hands the tab to you:
+
+| Line | What it means | What you do |
+|---|---|---|
+| `account row: not clicking: the page did not finish loading; finish in the browser` or `allow button: not clicking: the page did not finish loading; finish in the browser` | the page the click is for had not finished loading 5 seconds after the tool began to wait for it: its `document.readyState` was not `complete`, or the tab still showed the document before it. The tool did not look for the element and sent no mouse event; the tab is handed to you | finish in the browser, or run again |
+
+### The password lines
+
+These are all the lines the tool prints about the password. `(T)` stands for
+the Go type of the error, as `(T, cdp code N)` when Chrome answered with a
+DevTools protocol error whose code is `N`; no line ever holds the password or
+page content.
+
+At the start of the run, before anything is started, the tool checks
+`--password-env` and the variable. Where `run` still reads its own flags,
+before the first of gcloud's arguments and before `--`, `--password-env`
+without a value, written with three dashes, or with its name misspelled
+after one or two hyphens (such as `--Password-Env`) prints the usage text
+and exits 2, as any unknown flag does. A form that does not start with a
+plain hyphen, such as the flag written with an en dash or without dashes,
+is not read as a flag there but as the first of gcloud's arguments. After
+the first of gcloud's arguments or after `--` all these forms print the
+line about the flag's place below instead. The rule recognizes the flag's
+name in any case, with any separator or none, and in full-width characters
+(U+FF01 to U+FF5E, as in `－－ｐａｓｓｗｏｒｄ－ｅｎｖ`), but not a name
+with other letters: a typo such as `--pasword-env` after the first of
+gcloud's arguments or after `--` is neither recognized nor refused. Such an
+argument goes to gcloud, and the variable stays set, so every process the
+run starts inherits it. The safe way is to paste the command as it is
+written here. The other refusals are these lines:
+
+| Line | What it means | What you do |
+|---|---|---|
+| `--password-env takes the name of an environment variable (letters, digits and _, not starting with a digit), not the password` | the value after the flag is not a plain variable name; exit 2, and the variable was not read | pass the variable's name |
+| `--password-env must be a flag of run on its own, before gcloud's arguments and before --, and no other argument, not even the variable's name, may contain password-env in any case or with any separator` | an argument of `run` names the flag but is not the flag itself, with or without `--password-env` on the command line. The rule looks at every argument of `run`; an argument names the flag when, with every full-width character (U+FF01 to U+FF5E) read as its ASCII counterpart, lower-cased and with every character other than the letters a-z and the digits dropped, it contains `passwordenv`. So it covers the flag after the first of gcloud's arguments or after `--`, where it would have gone to gcloud; the flag taken by another flag as its value, as `--profile-directory` does when its own value is missing; a wrong dash, case or separator; a gcloud argument that merely contains the name; a value of one of `run`'s own flags that contains it, such as a profile directory or an account; and a variable whose own name contains it, such as `PASSWORD_ENV`, written after the flag or joined to it with `=`. Exit 2, and the variable was not read | put the flag among the tool's own flags, give every flag before it its value, keep the name out of every other argument, and keep the password in a variable whose name does not contain it |
+| `--password-env may be given only once` | the flag was given more than once; exit 2, and no variable was read | give it once |
+| `--password-env names a variable that the run itself uses (PATH, HOME, TMPDIR, BROWSER, GCLOUD_LOGIN_SOCK); keep the password in a variable of its own` | the name is one the run reads or sets for its own work or for gcloud; exit 2, and the variable was not read | use a name of its own |
+| `the variable named by --password-env is unset or empty; nothing was started` | exit 2; an empty variable is removed from the tool's environment all the same | fill the variable on the same command line |
+| `the variable named by --password-env does not hold valid UTF-8; nothing was started` | exit 2; the variable was removed from the tool's environment | check what fills the variable |
+| `cannot remove the variable named by --password-env from the environment (T); nothing was started` | the system refused to remove the variable, so the run stops before any process could inherit it; exit 1. Not expected on macOS, where removing a variable does not fail | run without the flag and type the password yourself, and do not fill the variable either: a variable that is filled while the flag is absent is inherited by every process the run starts |
+| `password: not typed: Chrome was already running; the password is typed only into a Chrome this run started` | printed right after `using the dedicated Chrome that runs on port N`; the password is dropped, and the run goes on as without the flag. Whether this run started the Chrome is known only as far as `lsof` run as you can tell: it does not see a process of another local account that listens on the loopback address | type the password yourself, or quit that Chrome and run again |
+
+On the password page the attempt has one of three outcomes: nothing typed (a
+`password: not typed:` line says why), typed and the page moved on, or typed
+and the page did not move on, which includes text that was typed but not
+submitted. The lines tell apart where it stopped: finding the field (the
+`not typed` lines and `password field: clicked`), the browser and the page
+taking the text (the lines after the click), and Google taking the password
+(the last rows).
+
+With `--password-env` given, no `password:` line is printed at all when
+Chrome is not used, when the tab is not created or the tool cannot attach to
+it, or when the run ends before the tab reaches the password page; the
+summary then says `password typed: no`. The same holds for a run that ends
+during the attempt, before the text was inserted: its output about the
+password can then end with `password field: clicked` or `password field:
+press outcome unknown, interrupted during dispatch`, or hold nothing about
+it when the run ended before the click, and the summary says `password
+typed: no`.
+
+| Line | What it means | What you do |
+|---|---|---|
+| `password: not typed: the tab was handed to you earlier in this run` | an earlier step handed the tab to you, so nothing is automated any more | type the password yourself |
+| `password: not typed: this run's click on the account row did not directly precede the page` | the password page did not come right after this run's account click: Google skipped the chooser (which `--login-hint` can cause), or another page came in between | type the password yourself; "Allow" is still clicked |
+| `password: not typed: N element(s) matched, M visible; need exactly one visible` | the page does not have exactly one visible `input[type="password"]`; Google's page may have changed | type the password yourself |
+| `password: not typed: the field is disabled` | the one visible password field is disabled, by its own attribute or by a disabled `fieldset` | type the password yourself |
+| `password: not typed: the field is read-only` | the one visible password field is read-only | type the password yourself |
+| `password: not typed:` followed by one of `the page did not finish loading`, `the selector query failed (T)`, `could not inspect every matched element`, `scrolling into view failed (T)`, `computing the click point failed (T)`, `the click point is outside the element box`, `moving the mouse failed (T)`, `recomputing the click point failed (T)`, `the element moved`, `the hit test failed (T)`, `the element is not rendered`, `another element is at the click point`, `the tab cannot be re-checked (T)`, `the page changed before the click`, `too close to the overall deadline` | the click sequence of step 5 refused the field before the press: no mouse button event was sent, although a refusal after the mouse moved to the field comes after that mouse-moved event; this is not a hand-over | type the password yourself |
+| `password field: clicked` | the field was found and clicked | nothing |
+| `password field: dispatching the press failed (T); finish in the browser`, `password field: press sent, dispatching the release failed (T); finish in the browser` or `password field: press outcome unknown, interrupted during dispatch` | the click on the field failed, or its outcome is unknown; nothing was typed and the tab is handed to you. The outcome is unknown for one of three causes: the run ended (gcloud exited, an interrupt, or the overall timeout); the press got no answer from Chrome within its own time limit of 5 seconds; or the connection to Chrome was lost or Chrome quit, which the DevTools library reports as a cancelled call | look at the tab and finish in the browser |
+| `password: not typed:` followed by one of `the page changed after the click`, `the tab cannot be re-checked after the click (T)`, `the field cannot be checked after the click (T)`, `the field does not have the focus after the click`, `the field is disabled after the click`, `the field is read-only after the click`, `the main frame cannot be read (T)`, `the main frame is not the password page of the sign-in origin`, `too close to the overall deadline after the click` | the field was clicked, but a check before the text was sent failed. `the main frame is not the password page of the sign-in origin` means that the document Chrome reports for the tab is not `https://accounts.google.com/v3/signin/challenge/pwd` in the document in which the field was checked, or that a navigation away from it has started | type the password yourself |
+| `password: not typed: the field is not empty` | the field already held something after the click, for example from Chrome's password manager or the page; nothing was typed or submitted | check the field and finish yourself |
+| `password: typing failed (T); finish in the browser` | Chrome refused or did not answer `Input.insertText`; the tab is handed to you | finish in the browser |
+| `password: typing outcome unknown, interrupted during dispatch` | the text was being sent when one of three things happened: the run ended (gcloud exited, an interrupt, or the overall timeout); Chrome did not answer within the call's own time limit of 5 seconds; or the connection to Chrome was lost or Chrome quit, which the DevTools library reports as a cancelled call. The text may be in the field, and the tab is handed to you | look at the tab: finish in the browser if gcloud still waits, otherwise close the tab |
+| `password: typed, but the main frame cannot be read (T); no Enter sent; finish in the browser` or `password: typed, but the main frame is no longer the password page of the sign-in origin; no Enter sent; finish in the browser` | the text was sent, but before the Enter the tab's document could not be read, or was no longer the password page the text went into: another address, another document, or a navigation under way. Nothing was submitted; the text may still be in the field | finish in the browser, or close the tab |
+| `password: the field did not take the typed text; no Enter sent; finish in the browser` | the text was sent, but the field does not hold as many characters as the password, or it lost the focus, was disabled or turned read-only: the page refused or changed input sent over DevTools. Nothing was submitted | finish in the browser |
+| `password: typed, but the field cannot be checked (T); no Enter sent; finish in the browser` | the text was sent, but the check of the field before Enter could not be made; nothing was submitted | finish in the browser |
+| `password: typed; the run ended before Enter was sent` | the run ended (gcloud exited, an interrupt, or the overall timeout) after the text was sent and before the Enter; nothing was submitted, and the text may still be in the field | close the tab, or finish in the browser if gcloud still waits |
+| `password: typed, but too close to the overall deadline to send Enter; finish in the browser` | less than 2 seconds were left before the overall time limit after the text was sent; nothing was submitted | finish in the browser before gcloud gives up, or run again with a longer `--timeout` |
+| `password: typed, sending Enter failed (T); finish in the browser`, `password: typed, Enter outcome unknown, interrupted during dispatch` or `password: typed, Enter sent, releasing the key failed (T); finish in the browser` | the text is in the field, but the Enter could not be sent completely; the tab is handed to you. The outcome is unknown for one of three causes: the run ended (gcloud exited, an interrupt, or the overall timeout); the key press got no answer from Chrome within its own time limit of 5 seconds; or the connection to Chrome was lost or Chrome quit, which the DevTools library reports as a cancelled call. The password may have been submitted or not | look at the tab: check the page and finish in the browser |
+| `password: typed and submitted` | the text was inserted and checked, and Enter was sent | wait for the next line |
+| `password: typed; the page moved on` | the tab left the password page within 15 seconds and the run goes on; or the run ended right after the Enter and the tool's last read of the tab saw another page than the one the password was submitted on, such as gcloud's page, the consent page or another challenge | approve on your phone if Google asks |
+| `password: typed, but the page did not move on; finish in the browser` | the tab stayed on the password page for 15 seconds after Enter: Google rejected the password or ignored the submit. The tab is handed to you | read the page and finish in the browser |
+| `password: typed and submitted; the run ended before the page changed` | the run ended (gcloud exited, an interrupt, or the overall timeout) after the Enter, before the tool saw the page move on or stay, and its last read of the tab still saw the page the password was submitted on, or could not read the tab | check the tab |
+
 ## Security notes
 
-- A debug port on a signed-in profile lets every local process act as you in
-  that browser. So the dedicated Chrome runs only for the login and is closed
-  afterwards (unless you pass `--keep-chrome` or it was already running).
+- The debug port listens on the loopback interface, where every local
+  process can connect to it: the processes of other users of the Mac too,
+  not only yours. On a signed-in profile that lets any of them act as you in
+  that browser. So the dedicated Chrome runs only for the login and is
+  closed afterwards (unless you pass `--keep-chrome` or it was already
+  running).
 - The tool never uses port 9222, which the everyday Chrome uses for its
   approval-mode debugging, and it never connects to a websocket address other
   than `127.0.0.1` on the configured port.
-- It clicks only in the tab it created, only on the two known paths, and
+- With `--password-env` the password travels from the variable to Chrome
+  over the local DevTools connection, as the text of one `Input.insertText`
+  command. Know what an environment variable exposes:
+  - Every process inherits its parent's environment unless the variable is
+    removed. The tool removes it from its own environment before it starts
+    any process, so neither gcloud, Chrome, `lsof`, `ps`, `gcloud-login open`
+    nor `open(1)` gets it. It does so only when `--password-env` comes before
+    gcloud's arguments and before `--`; placed later, the flag would go to
+    gcloud and the variable would stay, so the run refuses it, and so it
+    does when another flag takes `--password-env` as its value or any other
+    argument, the variable's own name included, contains the flag's name in
+    any case and with any separator.
+  - A variable that is filled while `--password-env` is not given is
+    inherited by every process the run starts, gcloud and Chrome included.
+    Fill it only on the command line of a run that names it; never `export`
+    it.
+  - Removing it does not hide it from the process list. On macOS (measured on
+    macOS 27.3 with Go 1.27.4) `ps -E -p <pid>` and `ps eww <pid>`, run by
+    the same user or by root, still show the variable and the password for the
+    tool's own process for as long as the run lasts: they read the
+    environment the process was started with, which removing the variable
+    does not change. The tool does not re-start itself without the variable
+    to avoid this.
+  - Typing the password into the command line puts it into your shell history,
+    and `export` in a shell profile keeps it in every shell and every process
+    started from it; fill the variable as shown under "Typing the password".
+  - A recording of the terminal (screen recording, `script(1)`, a terminal
+    session log) records what is on the screen; `read -rs` and a secret
+    manager keep the password off the screen, a password typed visibly does
+    not.
+  - The tool holds the password in its memory during the run and passes it
+    to nothing but that one DevTools command. It does not wipe it: Go
+    strings, the JSON of the DevTools message and Chrome hold copies that it
+    cannot clear.
+  - The password is your account's password, not a token for this login.
+    The debug port on the signed-in profile is already a strong capability:
+    any local process, of any user, can drive that browser, and while the
+    password is in the field it can read the field, as it can read anything
+    on the page.
+  - The DevTools connection is a plain WebSocket on the loopback interface,
+    not encrypted: root can read the password from it with a packet capture.
+  - After a hand-over the typed text can still be in the field, where
+    anything that can use the debug port can read it for as long as that
+    Chrome runs. Finish the login or close the tab; `--keep-chrome` keeps
+    such a Chrome open after the run.
+  - Chrome may offer to save the password in the dedicated profile. Decline:
+    otherwise the profile directory holds it from then on.
+  - The password is typed only into a Chrome that this run started (step 6
+    of "How it works"); a Chrome that was already listening on the port gets
+    no password. That a Chrome is the one this run started is checked with
+    `lsof` run as you, which does not see a process of another local account
+    that listens on the loopback address.
+  - Before the Enter the tool compares only the length of the field's value
+    with that of the password. A page script that changes the text and keeps
+    its length gets one submit of the changed text.
+  - `Input.insertText` has no target element: the text goes to whatever has
+    the focus. If the focus moves, or a new document arrives, in the
+    milliseconds between the tool's focus check and the insertion, that
+    receives the text. The checks after the insertion notice it and send no
+    Enter, but the text cannot be taken back.
+- The tool's lines never contain the password: they are fixed texts, and
+  errors of the DevTools commands that carry it are shown by Go type only.
+  The chromedp library's debug log stays off.
+- It clicks only in the tab it created, only on the two known paths (and,
+  with `--password-env`, on the password field of
+  `accounts.google.com/v3/signin/challenge/pwd`), and
   only after it opened that tab with a URL that passed the check in step 3:
   gcloud's own `client_id` and a `redirect_uri` on `localhost` with a port
   in 8085-8185. It recognises the chooser and the consent page by host and
@@ -310,7 +585,10 @@ text start with `gcloud-login: `; stdout is gcloud's.
   client or request. So when the tab is taken to another OAuth request
   before a click, for example by a URL typed into it or by an extension,
   the tool can click the account row and "Allow" for that request, and the
-  authorization code then goes to that request's redirect address. The tool
+  authorization code then goes to that request's redirect address. With
+  `--password-env` the tool also types the password for such a request when
+  its password page comes right after the account click, so the password
+  step no longer stands between that request and the "Allow" click. The tool
   also does not check which process wrote the URL to the hand-off socket:
   it takes the first URL that passes the check from any process of your
   user that reaches the socket.
@@ -329,9 +607,14 @@ text start with `gcloud-login: `; stdout is gcloud's.
 ## Known limits
 
 - The paths and selectors (`div[role="link"][data-identifier="<account>"]` on
-  the chooser, `#submit_approve_access button` on the consent page) are
+  the chooser, `#submit_approve_access button` on the consent page,
+  `input[type="password"]` on `/v3/signin/challenge/pwd`) are
   Google's and can change. When they do, the tool refuses the click and hands
-  the tab to you; it does not guess.
+  the tab to you, or for the password field types nothing and waits for you;
+  it does not guess.
+- A page that changes the element after it finished loading, on hover or on
+  a timer, still makes the tool refuse the click, by design: the wait for the
+  load does not cover such a change, and the tool does not retry a click.
 - When it attaches to the tab, the chromedp library evaluates one expression
   (`self`) in the page to tell a page from a worker. Everything else the tool
   reads from a page runs in an isolated world that the page's scripts cannot
@@ -339,7 +622,12 @@ text start with `gcloud-login: `; stdout is gcloud's.
 - It does not read button labels, so the UI language of the Google pages does
   not matter. It is built for one user on one Mac.
 - The re-verification flow (password and phone prompt) followed by an
-  automated "Allow" has not been run against Google yet.
+  automated "Allow" has not been run against Google yet. Neither has
+  `--password-env`: whether Google's password field is the only visible
+  `input[type="password"]`, and whether Google accepts a password inserted
+  over the DevTools Protocol and submitted with an Enter key event, is
+  something the first real run shows. It was tested against local stand-in
+  pages only.
 - When Chrome has to be closed with SIGTERM because `Browser.close` could not
   be sent or Chrome refused it (the summary then says `started; sent SIGTERM
   because Browser.close failed: ...`), it leaves `SingletonLock`,
@@ -350,7 +638,7 @@ text start with `gcloud-login: `; stdout is gcloud's.
   `$TMPDIR` stay, one per such close.
 - If the tool itself is killed with SIGKILL, or crashes before its cleanup
   runs, the Chrome it started keeps running with its debug port open, and any
-  process of the same user can drive that Chrome through the port until it is
-  quit. `pgrep -f -- '--user-data-dir=.*/gcloud-login-chrome'` lists the
+  local process, of any user, can drive that Chrome through the port until it
+  is quit. `pgrep -f -- '--user-data-dir=.*/gcloud-login-chrome'` lists the
   processes of that Chrome (for the default profile directory); quitting that
   Chrome ends it.
