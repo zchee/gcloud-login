@@ -182,10 +182,11 @@ func Attach(ctx context.Context, cfg Config) (*Browser, error) {
 	if err := CheckPort(cfg.Port); err != nil {
 		return nil, err
 	}
-	b, err := connect(ctx, cfg)
+	ws, err := readVersion(ctx, cfg.Port)
 	if err != nil {
 		return nil, err
 	}
+	b := newBrowser(ctx, cfg, ws)
 	if err := b.verify(ctx, cfg); err != nil {
 		b.Release()
 		return nil, err
@@ -378,16 +379,6 @@ func ownWebSocket(raw string, port int) bool {
 		u.String() == raw
 }
 
-// connect reads the websocket address from the port and prepares a
-// browser-level DevTools connection to it.
-func connect(ctx context.Context, cfg Config) (*Browser, error) {
-	ws, err := readVersion(ctx, cfg.Port)
-	if err != nil {
-		return nil, err
-	}
-	return newBrowser(ctx, cfg, ws), nil
-}
-
 // newBrowser prepares a browser-level DevTools connection to the websocket
 // address ws; chromedp dials it at the first call. ws must be an address that
 // ownWebSocket accepted: the allocator dials such an address as it is, while
@@ -475,16 +466,19 @@ func HeadfulUserAgent(ctx context.Context, binary string) (string, error) {
 	return userAgentFor(string(out))
 }
 
+// errNoVersion reports an output of `chrome --version` without a version.
+var errNoVersion = errors.New("no version in the output of --version")
+
 // userAgentFor returns uaTemplate for the major version in the output of
 // `chrome --version`.
 func userAgentFor(version string) (string, error) {
 	m := chromeVersion.FindStringSubmatch(version)
 	if m == nil {
-		return "", errors.New("no version in the output of --version")
+		return "", errNoVersion
 	}
 	major, err := strconv.Atoi(m[1])
 	if err != nil || major <= 0 {
-		return "", errors.New("no version in the output of --version")
+		return "", errNoVersion
 	}
 	return fmt.Sprintf(uaTemplate, major), nil
 }
