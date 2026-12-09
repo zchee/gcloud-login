@@ -105,10 +105,14 @@ type Config struct {
 	// constant format string from chromedp and must not format the
 	// arguments, which can hold raw protocol messages.
 	Logf func(format string)
+	// Headless starts Chrome with --headless, without a window. It applies
+	// only to a Chrome that Ensure starts; a Chrome that already runs keeps
+	// the mode it was started in, which Browser.Headless reports.
+	Headless bool
 
 	// extraArgs are further switches for a Chrome that start launches. Only
-	// the tests of this package set them, to start Chrome headless; the
-	// program itself never passes any.
+	// the tests of this package set them; the program itself never passes
+	// any.
 	extraArgs []string
 }
 
@@ -117,6 +121,9 @@ type Browser struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	started bool
+	// headless is true when the verified command line of the browser holds a
+	// --headless switch.
+	headless bool
 	// leader is the Chrome this run started; it signals Chrome and its
 	// process group and reaps Chrome after the last signal.
 	leader *proc.Leader
@@ -197,9 +204,11 @@ func listening(ctx context.Context, port int) (v4, v6 bool) {
 
 // start launches the Chrome binary itself, not through open(1), so that its
 // process is known and its flags are not dropped by an instance that runs
-// already. It passes only the profile, the port and --no-first-run, plus the
-// switches that this package's tests set in cfg.extraArgs: no automation or
-// headless flag, which would change what Google's pages see.
+// already. It passes only the profile, the port, --no-first-run and, when
+// cfg.Headless is set, --headless, plus the switches that this package's tests
+// set in cfg.extraArgs. It passes no automation switch and does not change the
+// user agent: a headless Chrome reports itself as HeadlessChrome to the pages
+// it loads.
 //
 // The Chrome counts as started by this run only when the process that
 // listens on the port is the process start spawned. That is checked with
@@ -212,7 +221,11 @@ func listening(ctx context.Context, port int) (v4, v6 bool) {
 // so that its id and the group's cannot have been handed to another process
 // when a signal goes out. Every failure path stops the group and then reaps.
 func start(ctx context.Context, cfg Config) (*Browser, error) {
-	args := append(slices.Clone(cfg.extraArgs), "--user-data-dir="+cfg.UserDataDir)
+	args := slices.Clone(cfg.extraArgs)
+	if cfg.Headless {
+		args = append(args, "--headless")
+	}
+	args = append(args, "--user-data-dir="+cfg.UserDataDir)
 	if cfg.ProfileDirectory != "" {
 		args = append(args, "--profile-directory="+cfg.ProfileDirectory)
 	}
@@ -413,6 +426,7 @@ func (b *Browser) verify(ctx context.Context, cfg Config) error {
 	if !Matches(cmdline, cfg.UserDataDir, cfg.Port) {
 		return ErrNotDedicated
 	}
+	b.headless = HasSwitch(cmdline, "headless")
 	return nil
 }
 
@@ -537,6 +551,32 @@ func Matches(cmdline, userDataDir string, port int) bool {
 	return ok && p == strconv.Itoa(port)
 }
 
+// HasSwitch reports whether cmdline holds the switch name, with or without a
+// value, written with "--" or with the single "-" that Chrome accepts as well.
+// A switch starts the line or follows a space. Both sources of the command
+// line join the arguments with spaces, so a value that itself holds " --name"
+// or " -name", such as a profile directory, also counts as the switch: the
+// check errs toward finding the switch, never toward missing it.
+func HasSwitch(cmdline, name string) bool {
+	key := "-" + name
+	for i := 0; i < len(cmdline); {
+		j := strings.Index(cmdline[i:], key)
+		if j < 0 {
+			return false
+		}
+		at, end := i+j, i+j+len(key)
+		start := at
+		if start > 0 && cmdline[start-1] == '-' {
+			start--
+		}
+		if (start == 0 || cmdline[start-1] == ' ') && (end == len(cmdline) || cmdline[end] == ' ' || cmdline[end] == '=') {
+			return true
+		}
+		i = end
+	}
+	return false
+}
+
 // lastSwitch returns the value of the last "--name=" switch in cmdline. A
 // switch starts the line or follows a space.
 func lastSwitch(cmdline, name string) (string, bool) {
@@ -588,6 +628,12 @@ func (b *Browser) Context() context.Context {
 // Started reports whether this run started the Chrome.
 func (b *Browser) Started() bool {
 	return b.started
+}
+
+// Headless reports whether the Chrome runs without a window, as its verified
+// command line says.
+func (b *Browser) Headless() bool {
+	return b.headless
 }
 
 // Ended reports whether this run started the Chrome and has seen it end: its

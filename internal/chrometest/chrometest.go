@@ -70,6 +70,13 @@ type Chrome struct {
 // free and removes the profile. extra holds further Chrome switches.
 func Start(t testing.TB, port int, extra ...string) *Chrome {
 	t.Helper()
+	return StartHeadlessAs(t, port, "--headless", extra...)
+}
+
+// StartHeadlessAs is Start with the headless switch spelt as headless, such
+// as "-headless", which Chrome accepts as well.
+func StartHeadlessAs(t testing.TB, port int, headless string, extra ...string) *Chrome {
+	t.Helper()
 	if _, err := os.Stat(Binary); err != nil {
 		t.Fatalf("this test needs Google Chrome at %q: %v", Binary, err)
 	}
@@ -85,7 +92,7 @@ func Start(t testing.TB, port int, extra ...string) *Chrome {
 	// Without component updates Chrome downloads nothing into
 	// com.google.Chrome.chrome_chrome_url_fetcher_.* directories under
 	// $TMPDIR, which it would leave behind.
-	args := append([]string{"--headless", "--no-first-run", "--no-default-browser-check", "--disable-component-update"}, extra...)
+	args := append([]string{headless, "--no-first-run", "--no-default-browser-check", "--disable-component-update"}, extra...)
 	// The profile and the port come last, so that they are the switches
 	// Chrome and the identity check use.
 	args = append(args, "--user-data-dir="+dir, "--remote-debugging-port="+strconv.Itoa(port), "about:blank")
