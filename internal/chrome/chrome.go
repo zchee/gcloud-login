@@ -38,8 +38,8 @@ import (
 	"github.com/chromedp/chromedp/remote"
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/diag"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 const (

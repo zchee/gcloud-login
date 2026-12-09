@@ -18,7 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 // Binary is the Chrome executable the tests use.

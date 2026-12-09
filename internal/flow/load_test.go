@@ -16,8 +16,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 // How the guarded page of a loadSite loads.

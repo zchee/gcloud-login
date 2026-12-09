@@ -1,4 +1,4 @@
-module github.com/zchee/gcloud-auth-automation
+module github.com/zchee/gcloud-login
 
 go 1.27
 

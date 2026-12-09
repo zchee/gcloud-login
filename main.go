@@ -44,12 +44,12 @@ import (
 
 	"github.com/chromedp/cdproto/target"
 
-	"github.com/zchee/gcloud-auth-automation/internal/authurl"
-	"github.com/zchee/gcloud-auth-automation/internal/chrome"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
-	"github.com/zchee/gcloud-auth-automation/internal/flow"
-	"github.com/zchee/gcloud-auth-automation/internal/handoff"
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/authurl"
+	"github.com/zchee/gcloud-login/internal/chrome"
+	"github.com/zchee/gcloud-login/internal/diag"
+	"github.com/zchee/gcloud-login/internal/flow"
+	"github.com/zchee/gcloud-login/internal/handoff"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 const usageText = `usage:

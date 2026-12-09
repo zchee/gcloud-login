@@ -1,4 +1,4 @@
-# gcloud-auth-automation project gitattributes file
+# gcloud-login project gitattributes file
 #  https://github.com/github-linguist/linguist/blob/main/docs/overrides.md
 
 * text=auto eol=lf

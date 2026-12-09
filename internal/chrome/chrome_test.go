@@ -28,8 +28,8 @@ import (
 	"github.com/chromedp/chromedp/remote"
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 // The test binary also stands in for the Chrome executable that start

@@ -12,7 +12,7 @@ import (
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/chromedp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/chrometest"
 )
 
 func TestHasSwitch(t *testing.T) {

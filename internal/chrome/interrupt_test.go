@@ -16,8 +16,8 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 // With closerEnv set to a profile directory, the test binary is a closer: a

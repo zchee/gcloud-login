@@ -18,8 +18,8 @@ import (
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/authurl"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/authurl"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 // Default timings of the driver.

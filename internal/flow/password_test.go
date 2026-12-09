@@ -20,8 +20,8 @@ import (
 	"github.com/chromedp/cdproto/input"
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 // pwCanary stands in for the account password. It is never printed: the tests

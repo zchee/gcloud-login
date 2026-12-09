@@ -31,13 +31,13 @@ import (
 	gocmp "github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 
-	"github.com/zchee/gcloud-auth-automation/internal/authurl"
-	"github.com/zchee/gcloud-auth-automation/internal/chrome"
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
-	"github.com/zchee/gcloud-auth-automation/internal/flow"
-	"github.com/zchee/gcloud-auth-automation/internal/handoff"
-	"github.com/zchee/gcloud-auth-automation/internal/proc"
+	"github.com/zchee/gcloud-login/internal/authurl"
+	"github.com/zchee/gcloud-login/internal/chrome"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/diag"
+	"github.com/zchee/gcloud-login/internal/flow"
+	"github.com/zchee/gcloud-login/internal/handoff"
+	"github.com/zchee/gcloud-login/internal/proc"
 )
 
 // The test binary also acts as a stand-in for the gcloud executable: with

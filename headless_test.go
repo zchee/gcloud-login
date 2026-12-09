@@ -13,8 +13,8 @@ import (
 	"github.com/chromedp/cdproto/target"
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
-	"github.com/zchee/gcloud-auth-automation/internal/flow"
+	"github.com/zchee/gcloud-login/internal/diag"
+	"github.com/zchee/gcloud-login/internal/flow"
 )
 
 func TestParseRunHeadless(t *testing.T) {

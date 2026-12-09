@@ -12,8 +12,8 @@ import (
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrome"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/chrome"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 const (

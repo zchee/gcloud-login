@@ -14,7 +14,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/chrometest"
 )
 
 // observerScript is a member of a stand-in's process group that reports, by

@@ -24,9 +24,9 @@ import (
 	"github.com/chromedp/chromedp/remote"
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrome"
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/chrome"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 // The fixture pages below reproduce the structure observed on Google's real

@@ -22,7 +22,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-login/internal/diag"
 )
 
 // EnvSocket names the environment variable that carries the socket path from

@@ -29,10 +29,10 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 
-	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
-	"github.com/zchee/gcloud-auth-automation/internal/diag"
-	"github.com/zchee/gcloud-auth-automation/internal/flow"
-	"github.com/zchee/gcloud-auth-automation/internal/handoff"
+	"github.com/zchee/gcloud-login/internal/chrometest"
+	"github.com/zchee/gcloud-login/internal/diag"
+	"github.com/zchee/gcloud-login/internal/flow"
+	"github.com/zchee/gcloud-login/internal/handoff"
 )
 
 // The tests of --password-env use a variable of their own and a canary in

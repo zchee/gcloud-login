@@ -1,4 +1,4 @@
-# gcloud-auth-automation
+# gcloud-login
 
 `gcloud-login run` runs `gcloud auth login --update-adc` and does the two clicks
 of that login for you: it picks your account on Google's account chooser and
@@ -95,8 +95,8 @@ To install into `$(go env GOPATH)/bin` under the name `gcloud-login`:
 go build -o "$(go env GOPATH)/bin/gcloud-login" .
 ```
 
-`go install` also works, but it names the binary after the module
-(`gcloud-auth-automation`).
+`go install github.com/zchee/gcloud-login@latest` installs it under the
+same name, `gcloud-login`.
 
 The path of the binary must not contain `"`, `\`, `:` or `%`, because gcloud's
 Python reads it back from the `BROWSER` variable; the tool checks this and
