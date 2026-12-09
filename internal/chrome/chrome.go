@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,7 +108,10 @@ type Config struct {
 	Logf func(format string)
 	// Headless starts Chrome with --headless, without a window. It applies
 	// only to a Chrome that Ensure starts; a Chrome that already runs keeps
-	// the mode it was started in, which Browser.Headless reports.
+	// the mode it was started in, which Browser.Headless reports. Such a
+	// Chrome also gets --user-agent with the user agent a Chrome of the same
+	// major version has with a window, when its version can be read; see
+	// HeadfulUserAgent.
 	Headless bool
 
 	// extraArgs are further switches for a Chrome that start launches. Only
@@ -122,8 +126,10 @@ type Browser struct {
 	cancel  context.CancelFunc
 	started bool
 	// headless is true when the verified command line of the browser holds a
-	// --headless switch.
+	// --headless switch, and headful when it also holds a --user-agent
+	// switch whose value does not say Headless.
 	headless bool
+	headful  bool
 	// leader is the Chrome this run started; it signals Chrome and its
 	// process group and reaps Chrome after the last signal.
 	leader *proc.Leader
@@ -205,10 +211,12 @@ func listening(ctx context.Context, port int) (v4, v6 bool) {
 // start launches the Chrome binary itself, not through open(1), so that its
 // process is known and its flags are not dropped by an instance that runs
 // already. It passes only the profile, the port, --no-first-run and, when
-// cfg.Headless is set, --headless, plus the switches that this package's tests
-// set in cfg.extraArgs. It passes no automation switch and does not change the
-// user agent: a headless Chrome reports itself as HeadlessChrome to the pages
-// it loads.
+// cfg.Headless is set, --headless and the --user-agent of HeadfulUserAgent,
+// plus the switches that this package's tests set in cfg.extraArgs. It passes
+// no automation switch. Without the user agent a headless Chrome reports itself
+// as HeadlessChrome, and Google answers it with its lite sign-in pages, which
+// skip 2-Step Verification and give a login that gcloud has to confirm again
+// before it can use it.
 //
 // The Chrome counts as started by this run only when the process that
 // listens on the port is the process start spawned. That is checked with
@@ -224,6 +232,11 @@ func start(ctx context.Context, cfg Config) (*Browser, error) {
 	args := slices.Clone(cfg.extraArgs)
 	if cfg.Headless {
 		args = append(args, "--headless")
+		// Without a version the Chrome keeps its own user agent, which
+		// Browser.HeadfulUserAgent then reports.
+		if ua, err := HeadfulUserAgent(ctx, cfg.Binary); err == nil {
+			args = append(args, "--user-agent="+ua)
+		}
 	}
 	args = append(args, "--user-data-dir="+cfg.UserDataDir)
 	if cfg.ProfileDirectory != "" {
@@ -427,7 +440,53 @@ func (b *Browser) verify(ctx context.Context, cfg Config) error {
 		return ErrNotDedicated
 	}
 	b.headless = HasSwitch(cmdline, "headless")
+	ua, ok := lastSwitch(cmdline, "user-agent")
+	b.headful = b.headless && ok && ua != "" && !strings.Contains(ua, "Headless")
 	return nil
+}
+
+// uaTemplate is the user agent of Chrome with a window on macOS, where the
+// reduced user agent fixes everything but the major version.
+const uaTemplate = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36"
+
+// chromeVersion matches the version that `chrome --version` prints, such as
+// "Google Chrome 159.0.8154.59".
+var chromeVersion = regexp.MustCompile(`\b(\d+)\.\d+\.\d+\.\d+\b`)
+
+// HeadfulUserAgent returns the user agent that the Chrome executable binary
+// has with a window, built from the major version that `binary --version`
+// prints. A headless Chrome differs from it only in saying HeadlessChrome
+// instead of Chrome; its client hints name Google Chrome either way.
+func HeadfulUserAgent(ctx context.Context, binary string) (string, error) {
+	vctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, binary, "--version")
+	// Its own process group keeps the terminal's Ctrl-C away from it, as
+	// for the helpers. An executable that starts a browser instead of
+	// printing its version is stopped with everything it started in that
+	// group when the time is up, and the wait for its output ends then too.
+	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "", diag.Wrap("cannot read the Chrome version", err)
+	}
+	return userAgentFor(string(out))
+}
+
+// userAgentFor returns uaTemplate for the major version in the output of
+// `chrome --version`.
+func userAgentFor(version string) (string, error) {
+	m := chromeVersion.FindStringSubmatch(version)
+	if m == nil {
+		return "", errors.New("no version in the output of --version")
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil || major <= 0 {
+		return "", errors.New("no version in the output of --version")
+	}
+	return fmt.Sprintf(uaTemplate, major), nil
 }
 
 // helper returns the command that runs name, lsof or ps, for a check of the
@@ -634,6 +693,13 @@ func (b *Browser) Started() bool {
 // command line says.
 func (b *Browser) Headless() bool {
 	return b.headless
+}
+
+// HeadfulUserAgent reports whether a headless Chrome was started with a user
+// agent that does not say Headless, as its verified command line says, so
+// that Google serves it its regular sign-in pages.
+func (b *Browser) HeadfulUserAgent() bool {
+	return b.headful
 }
 
 // Ended reports whether this run started the Chrome and has seen it end: its

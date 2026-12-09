@@ -71,10 +71,10 @@ func TestHasSwitch(t *testing.T) {
 
 // TestEnsureStartsChromeHeadless starts a real Chrome through Ensure with
 // Headless set, the way a run does by default, with no headless switch from
-// the test. The started browser must report itself as headless, by its
-// command line and by its user agent, and a second connection made through
-// Attach with Headless unset must still report the mode the running Chrome was
-// started in.
+// the test. The started browser must run headless by its command line and
+// report the user agent of a Chrome with a window of its own major version,
+// and a second connection made through Attach with Headless unset must still
+// report the mode the running Chrome was started in.
 func TestEnsureStartsChromeHeadless(t *testing.T) {
 	if _, err := os.Stat(chrometest.Binary); err != nil {
 		t.Fatalf("this test needs Google Chrome at %q: %v", chrometest.Binary, err)
@@ -113,8 +113,18 @@ func TestEnsureStartsChromeHeadless(t *testing.T) {
 		t.Fatalf("Browser.getVersion: %v", err)
 	}
 	t.Logf("product %q, user agent %q", v.Product, v.UserAgent)
-	if !strings.Contains(v.UserAgent, "HeadlessChrome/") {
-		t.Errorf("user agent %q lacks HeadlessChrome/; the comment on start and the README say that pages see it", v.UserAgent)
+	want, err := HeadfulUserAgent(ctx, chrometest.Binary)
+	if err != nil {
+		t.Fatalf("HeadfulUserAgent() error = %v", err)
+	}
+	if v.UserAgent != want || strings.Contains(v.UserAgent, "Headless") {
+		t.Errorf("user agent %q, want %q, the one of a Chrome with a window", v.UserAgent, want)
+	}
+	if major, _, _ := strings.Cut(strings.TrimPrefix(v.Product, "Chrome/"), "."); !strings.Contains(want, "Chrome/"+major+".0.0.0") {
+		t.Errorf("user agent %q does not carry the major version of %q", want, v.Product)
+	}
+	if !b.HeadfulUserAgent() {
+		t.Errorf("HeadfulUserAgent() = false for a Chrome started with Config.Headless")
 	}
 
 	acfg := cfg
@@ -129,6 +139,9 @@ func TestEnsureStartsChromeHeadless(t *testing.T) {
 	}
 	if !a.Headless() {
 		t.Errorf("Headless() = false through Attach to a headless Chrome; it must report the running mode, not the configured one")
+	}
+	if !a.HeadfulUserAgent() {
+		t.Errorf("HeadfulUserAgent() = false through Attach to a Chrome started with the headful user agent")
 	}
 }
 
@@ -168,6 +181,45 @@ func TestAttachSeesEverySpellingOfHeadless(t *testing.T) {
 			}
 			if !b.Headless() {
 				t.Errorf("Headless() = false for a Chrome started with %s", tt.headless)
+			}
+			if b.HeadfulUserAgent() {
+				t.Errorf("HeadfulUserAgent() = true for a Chrome started without --user-agent")
+			}
+		})
+	}
+}
+
+func TestUserAgentFor(t *testing.T) {
+	tests := map[string]struct {
+		version string
+		want    string
+		wantErr bool
+	}{
+		"success: Google Chrome": {
+			version: "Google Chrome 159.0.8154.59 \n",
+			want:    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+		},
+		"success: Chrome for Testing": {
+			version: "Google Chrome for Testing 131.0.6778.85",
+			want:    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		},
+		"error: no version": {
+			version: "Google Chrome\n",
+			wantErr: true,
+		},
+		"error: a version with three parts only": {
+			version: "Google Chrome 159.0.8154",
+			wantErr: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := userAgentFor(tt.version)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("userAgentFor(%q) error = %v, want error %t", tt.version, err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("userAgentFor(%q) = %q, want %q", tt.version, got, tt.want)
 			}
 		})
 	}
