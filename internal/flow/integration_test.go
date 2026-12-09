@@ -252,7 +252,7 @@ func connect(t *testing.T, c *chrometest.Chrome) context.Context {
 	t.Helper()
 	ws := "ws://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(c.Port)) + c.WebSocketPath
 	quiet := func(string, ...any) {}
-	actx, acancel := remote.NewAllocator(t.Context(), ws, remote.NoModifyURL)
+	actx, acancel := remote.NewAllocator(t.Context(), ws)
 	bctx, bcancel := chromedp.NewContext(actx, chromedp.WithLogf(quiet), chromedp.WithErrorf(quiet))
 	t.Cleanup(func() {
 		bcancel()

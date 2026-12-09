@@ -3,8 +3,8 @@ module github.com/zchee/gcloud-auth-automation
 go 1.27
 
 require (
-	github.com/chromedp/cdproto v0.160.1
-	github.com/chromedp/chromedp v0.24.0
+	github.com/chromedp/cdproto v0.160.13
+	github.com/chromedp/chromedp v0.24.2
 	github.com/google/go-cmp v0.7.0
 	golang.org/x/sys v0.50.0
 )

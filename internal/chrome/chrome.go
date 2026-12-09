@@ -333,15 +333,23 @@ func readVersion(ctx context.Context, port int) (string, error) {
 	return v.WS, nil
 }
 
-// ownWebSocket reports whether raw is a browser websocket address on
-// 127.0.0.1 at port. chromedp would otherwise dial whatever address the
-// listener names, which could be another port.
+// ownWebSocket reports whether raw is a complete browser websocket address on
+// the literal loopback IP 127.0.0.1 at port, written exactly as url.URL.String
+// writes it back. chromedp's allocator looks the address up again, with a
+// request to /json/version of whoever holds the port at that moment, only for
+// a bare debugging-port address such as ws://127.0.0.1:9333/. An address with
+// /devtools/browser/ in its path and a literal IP host it parses, writes back
+// and dials as it is; the last condition makes that write-back a no-op, which
+// an upper-case scheme, an empty fragment or a path character that needs
+// escaping would not be. So chromedp dials exactly the address accepted here,
+// and the listener cannot point it at another port.
 func ownWebSocket(raw string, port int) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Scheme == "ws" && u.User == nil &&
 		u.Host == net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) &&
 		strings.HasPrefix(u.EscapedPath(), "/devtools/browser/") &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
+		u.String() == raw
 }
 
 // connect reads the websocket address from the port and prepares a
@@ -355,9 +363,12 @@ func connect(ctx context.Context, cfg Config) (*Browser, error) {
 }
 
 // newBrowser prepares a browser-level DevTools connection to the websocket
-// address ws; chromedp dials it at the first call. The connection does not end
-// with ctx, so that the Chrome step after the login can still use it; Release
-// ends it.
+// address ws; chromedp dials it at the first call. ws must be an address that
+// ownWebSocket accepted: the allocator dials such an address as it is, while
+// for a bare debugging-port address it would ask /json/version again and dial
+// whatever the listener on the port names at that moment. The connection does
+// not end with ctx, so that the Chrome step after the login can still use it;
+// Release ends it.
 func newBrowser(ctx context.Context, cfg Config, ws string) *Browser {
 	logf := func(prefix string) func(string, ...any) {
 		return func(format string, _ ...any) {
@@ -366,7 +377,7 @@ func newBrowser(ctx context.Context, cfg Config, ws string) *Browser {
 			}
 		}
 	}
-	actx, acancel := remote.NewAllocator(context.WithoutCancel(ctx), ws, remote.NoModifyURL)
+	actx, acancel := remote.NewAllocator(context.WithoutCancel(ctx), ws)
 	bctx, bcancel := chromedp.NewContext(actx, chromedp.WithLogf(logf("")), chromedp.WithErrorf(logf("error: ")))
 	return &Browser{ctx: bctx, cancel: func() { bcancel(); acancel() }}
 }

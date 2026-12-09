@@ -21,8 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/systeminfo"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
+	"github.com/chromedp/chromedp/remote"
 	gocmp "github.com/google/go-cmp/cmp"
 
 	"github.com/zchee/gcloud-auth-automation/internal/chrometest"
@@ -544,6 +547,18 @@ func TestOwnWebSocket(t *testing.T) {
 		"error: query":                          {raw: "ws://127.0.0.1:9333/devtools/browser/0b1c?x=1"},
 		"error: empty":                          {raw: ""},
 		"error: encoded path that would decode": {raw: "ws://127.0.0.1:9333/devtools/%62rowser/0b1c"},
+		"error: IPv6 loopback":                  {raw: "ws://[::1]:9333/devtools/browser/0b1c"},
+		"error: bare port address":              {raw: "ws://127.0.0.1:9333"},
+		"error: bare port address, slash":       {raw: "ws://127.0.0.1:9333/"},
+		"error: bare port at /json/version":     {raw: "ws://127.0.0.1:9333/json/version"},
+		"error: fragment":                       {raw: "ws://127.0.0.1:9333/devtools/browser/0b1c#x"},
+		"error: upper-case scheme":              {raw: "WS://127.0.0.1:9333/devtools/browser/0b1c"},
+		"error: empty fragment":                 {raw: "ws://127.0.0.1:9333/devtools/browser/0b1c#"},
+		"error: space in the path":              {raw: "ws://127.0.0.1:9333/devtools/browser/0b 1c"},
+		"error: vertical bar in the path":       {raw: "ws://127.0.0.1:9333/devtools/browser/0b|1c"},
+		"error: non-ASCII byte in the path":     {raw: "ws://127.0.0.1:9333/devtools/browser/0b1é"},
+		"success: escaped id kept as written":   {raw: "ws://127.0.0.1:9333/devtools/browser/0b%201c", want: true},
+		"success: Chrome's GUID id":             {raw: "ws://127.0.0.1:9333/devtools/browser/6f1e9c2a-3b4d-4e5f-8a7b-9c0d1e2f3a4b", want: true},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -595,7 +610,7 @@ func TestReadVersion(t *testing.T) {
 			},
 			wantErr: ErrNotDevTools,
 		},
-		"error: no Browser field, which would make chromedp's own lookup panic": {
+		"error: no Browser field": {
 			handler: func(int) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) }
 			},
@@ -628,6 +643,114 @@ func TestReadVersion(t *testing.T) {
 			}
 			if err == nil && !ownWebSocket(ws, port) {
 				t.Errorf("readVersion() returned %q, not an own websocket address", ws)
+			}
+		})
+	}
+}
+
+// TestNewBrowserDialsTheVerifiedAddress checks, with a plain local listener
+// and no Chrome, that the connection newBrowser makes sends exactly one
+// request, the websocket handshake for the address ownWebSocket accepted, and
+// never asks /json/version again. The listener answers /json/version, as
+// Chrome does, with an address of its own choosing and refuses every
+// handshake, so the first call fails right after the requests that matter.
+// The bare-address rows give the same listener to the allocator directly and
+// show that it does then ask /json/version and dial what the listener named,
+// so the verified rows cannot pass merely because nothing was dialled.
+func TestNewBrowserDialsTheVerifiedAddress(t *testing.T) {
+	type request struct {
+		Method  string
+		URI     string
+		Upgrade string
+	}
+	const named = "/devtools/browser/named-by-the-listener"
+	handshake := func(uri string) request { return request{Method: http.MethodGet, URI: uri, Upgrade: "websocket"} }
+	lookup := request{Method: http.MethodGet, URI: "/json/version"}
+
+	tests := map[string]struct {
+		// addr is the address given for the listener on 127.0.0.1:port.
+		addr func(port int) string
+		// viaNewBrowser builds the connection as production does; otherwise
+		// the address goes to remote.NewAllocator directly.
+		viaNewBrowser bool
+		want          []request
+	}{
+		"success: Chrome's address is dialled as it is": {
+			addr: func(port int) string {
+				return fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/6f1e9c2a-3b4d-4e5f-8a7b-9c0d1e2f3a4b", port)
+			},
+			viaNewBrowser: true,
+			want:          []request{handshake("/devtools/browser/6f1e9c2a-3b4d-4e5f-8a7b-9c0d1e2f3a4b")},
+		},
+		"success: an escaped id is dialled as written": {
+			addr:          func(port int) string { return fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/0b%%201c", port) },
+			viaNewBrowser: true,
+			want:          []request{handshake("/devtools/browser/0b%201c")},
+		},
+		"error: a bare address is looked up again and the named address dialled": {
+			addr: func(port int) string { return fmt.Sprintf("ws://127.0.0.1:%d", port) },
+			want: []request{lookup, handshake(named)},
+		},
+		"error: a bare address at /json/version is looked up again": {
+			addr: func(port int) string { return fmt.Sprintf("http://127.0.0.1:%d/json/version", port) },
+			want: []request{lookup, handshake(named)},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var (
+				mu  sync.Mutex
+				got []request
+			)
+			port := listenerPort(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				got = append(got, request{Method: r.Method, URI: r.RequestURI, Upgrade: r.Header.Get("Upgrade")})
+				mu.Unlock()
+				if r.URL.Path == "/json/version" {
+					// Chrome builds the address from the request's Host header.
+					_, _ = fmt.Fprintf(w, `{"Browser":"Fake/1","webSocketDebuggerUrl":"ws://%s%s"}`, r.Host, named)
+					return
+				}
+				http.NotFound(w, r)
+			})
+			addr := tt.addr(port)
+
+			var bctx context.Context
+			if tt.viaNewBrowser {
+				if !ownWebSocket(addr, port) {
+					t.Fatalf("ownWebSocket(%q, %d) = false; the row must use an address that production accepts", addr, port)
+				}
+				b := newBrowser(t.Context(), Config{Port: port}, addr)
+				t.Cleanup(b.Release)
+				bctx = b.Context()
+			} else {
+				quiet := func(string, ...any) {}
+				actx, acancel := remote.NewAllocator(t.Context(), addr)
+				ctx, cancel := chromedp.NewContext(actx, chromedp.WithLogf(quiet), chromedp.WithErrorf(quiet))
+				t.Cleanup(func() {
+					cancel()
+					acancel()
+				})
+				bctx = ctx
+			}
+
+			// The same first call that verify makes.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err := Within(ctx, func() (systeminfo.GetInfoResult, error) {
+				return chromedp.CallBrowser(bctx, systeminfo.GetInfo, cdp.Empty{})
+			})
+			switch {
+			case err == nil:
+				t.Fatal("the first call succeeded against a listener that refuses every handshake")
+			case ctx.Err() != nil:
+				t.Fatalf("the first call did not end within 5s: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if diff := gocmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("requests the listener received for %q (-want +got):\n%s", addr, diff)
 			}
 		})
 	}
