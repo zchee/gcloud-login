@@ -523,7 +523,9 @@ func TestRunPasswordEnvChildren(t *testing.T) {
 	}{
 		"success: with the flag, no child gets the variable or the password": {
 			flag: true,
-			want: []childRecord{{Role: "account"}, {Role: "chrome"}, {Role: "gcloud"}},
+			// Chrome runs twice in a headless run: once with --version for its
+			// user agent, once to start.
+			want: []childRecord{{Role: "account"}, {Role: "chrome"}, {Role: "chrome"}, {Role: "gcloud"}},
 		},
 		"success: the flag in its place, with other flags of run before and after it and gcloud's arguments after --": {
 			flag:     true,
@@ -534,6 +536,7 @@ func TestRunPasswordEnvChildren(t *testing.T) {
 		"success: without the flag every child gets the variable, so the records can see it": {
 			want: []childRecord{
 				{Role: "account", NameInEnv: true, CanaryInEnv: true},
+				{Role: "chrome", NameInEnv: true, CanaryInEnv: true},
 				{Role: "chrome", NameInEnv: true, CanaryInEnv: true},
 				{Role: "gcloud", NameInEnv: true, CanaryInEnv: true},
 			},
@@ -616,6 +619,11 @@ type passwordSite struct {
 	// chosen counts the posts of the lite chooser's form that selected the
 	// account.
 	chosen int
+	// withCode puts the authenticator code page between the password page
+	// and the consent page of the regular site; codes lists the codes it
+	// received.
+	withCode bool
+	codes    []string
 }
 
 func newPasswordSite(t *testing.T, port int) *passwordSite {
@@ -680,6 +688,33 @@ addEventListener('input', e => rep('input ' + e.inputType), true);
 			form, err := url.ParseQuery(string(body))
 			s.mu.Lock()
 			s.submits = append(s.submits, err == nil && form.Get("Passwd") == secretCanary)
+			s.mu.Unlock()
+			next := flow.ConsentPath
+			if s.withCode {
+				next = flow.PromptPath
+			}
+			http.Redirect(w, r, next+"?state="+canary, http.StatusSeeOther)
+		case flow.PromptPath:
+			// As on Google's page, the prompt page has more than one button;
+			// only "Try another way" leads to the list of challenges.
+			_, _ = fmt.Fprint(w, `<!doctype html><title>2-Step Verification</title>`+
+				`<button type="button" style="display:block;width:200px;height:40px" onclick="location.href='/resent'">Resend it</button>`+
+				`<button type="button" style="display:block;width:200px;height:40px" onclick="location.href='`+flow.SelectionPath+`?state=`+canary+`'">Try another way</button>`)
+		case flow.SelectionPath:
+			item := func(kind, dest string) string {
+				return `<div role="link" data-action="selectchallenge" data-challengetype="` + kind + `" style="display:block;width:400px;height:48px" onclick="location.href='` + dest + `'">challenge ` + kind + `</div>`
+			}
+			_, _ = fmt.Fprint(w, `<!doctype html><title>2-Step Verification</title>`+
+				item("39", "/phone-again")+item("6", flow.CodePath+"?state="+canary)+item("9", "/sms"))
+		case flow.CodePath:
+			_, _ = fmt.Fprint(w, `<!doctype html><title>2-Step Verification</title><form method="post" action="/code">`+
+				`<input type="tel" name="totpPin" id="totpPin" style="display:block;width:300px;height:40px"><button>Next</button></form>`)
+		case "/code":
+			form, err := url.ParseQuery(string(body))
+			s.mu.Lock()
+			if err == nil {
+				s.codes = append(s.codes, form.Get("totpPin"))
+			}
 			s.mu.Unlock()
 			http.Redirect(w, r, flow.ConsentPath+"?state="+canary, http.StatusSeeOther)
 		case flow.ConsentPath:
@@ -756,11 +791,13 @@ func (s *passwordSite) serveLite(w http.ResponseWriter, r *http.Request, body []
 	case path == flow.LegacyConsentPath:
 		// As on Google's page, both buttons submit the same form, and a
 		// script of the page puts which one was pressed into a hidden field.
+		// "Allow" starts disabled and is enabled a moment after the load.
 		_, _ = fmt.Fprint(w, `<!doctype html><title>Sign in - Google Accounts</title>`+
 			`<form method="POST" action="/signin/oauth/legacy/approval?flowName=GeneralOAuthFlow">`+
 			`<input type="hidden" id="submitAccess" name="approval_event_key" value="">`+
-			`<button type="submit" id="submit_approve_access" style="width:120px;height:40px" onclick="submitAccess.value='approve'">Allow</button>`+
-			`<button type="submit" id="submit_deny_access" style="width:120px;height:40px" onclick="submitAccess.value='deny'">Cancel</button></form>`)
+			`<button type="submit" id="submit_approve_access" disabled style="width:120px;height:40px" onclick="submitAccess.value='approve'">Allow</button>`+
+			`<button type="submit" id="submit_deny_access" style="width:120px;height:40px" onclick="submitAccess.value='deny'">Cancel</button></form>`+
+			`<script>setTimeout(() => { document.getElementById("submit_approve_access").disabled = false; }, 1000);</script>`)
 	case path == "/signin/oauth/legacy/approval" && r.Method == http.MethodPost:
 		form, err := url.ParseQuery(string(body))
 		if err != nil || form.Get("approval_event_key") != "approve" {
@@ -937,6 +974,9 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 		lite bool
 		// window makes the run treat the started Chrome as one with a window.
 		window bool
+		// otp puts the code page after the password page and passes
+		// --otp-command, which prints 123456.
+		otp bool
 		// wait is the line, besides the one that says the login reached
 		// gcloud, that ends the wait for the driver.
 		wait     string
@@ -959,6 +999,25 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 				"password field: clicked",
 				"password: typed and submitted",
 				"password: typed; the page moved on",
+				"allow button: clicked",
+				"account click: yes; password typed: yes; allow click: yes; waited for you: no; handed to you: no; chrome: started and closed",
+			},
+			wantRecords:  []childRecord{{Role: "account"}, {Role: "gcloud"}, {Role: "open"}},
+			wantSubmits:  []bool{true},
+			wantCanaries: 1,
+			wantEvents:   []string{"input insertText", "keydown Enter", "keyup Enter"},
+		},
+		"success: with --otp-command the run leaves the phone prompt for the authenticator app and types the code": {
+			flag: true,
+			otp:  true,
+			wait: "waiting for you in Chrome: sign-in challenge",
+			wantLines: []string{
+				"password: typed and submitted",
+				"another way: clicked",
+				"authenticator app: clicked",
+				"code field: clicked",
+				"code: typed and submitted",
+				"code: typed; the page moved on",
 				"allow button: clicked",
 				"account click: yes; password typed: yes; allow click: yes; waited for you: no; handed to you: no; chrome: started and closed",
 			},
@@ -1013,6 +1072,7 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			}
 			port := redirectPort(t)
 			site := newPasswordSiteOf(t, port, tt.lite)
+			site.withCode = tt.otp
 			binary, profile := site.chromeForRun(t)
 			chromePort := chrometest.FreePort(t)
 			report := setFake(t, "browser-open", "0")
@@ -1027,6 +1087,9 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			}
 			if tt.flag {
 				args = append(args, "--password-env", secretEnv)
+			}
+			if tt.otp {
+				args = append(args, "--otp-command", "printf '123456\\n'")
 			}
 			outlineDir := filepath.Join(t.TempDir(), "outlines")
 			if tt.lite {
@@ -1066,6 +1129,12 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			}
 			if b, err := os.ReadFile(filepath.Join(records, "open-stderr.txt")); err != nil || bytes.Contains(b, []byte(secretCanary)) {
 				t.Errorf("the open side's output: read error %v, holds the password: %t", err, bytes.Contains(b, []byte(secretCanary)))
+			}
+			site.mu.Lock()
+			codes := slices.Clone(site.codes)
+			site.mu.Unlock()
+			if tt.otp && !slices.Equal(codes, []string{"123456"}) {
+				t.Errorf("the code page received %q, want exactly one submit of the command's code", codes)
 			}
 			if got := site.chosenCount(); tt.lite && got != 1 {
 				t.Errorf("the lite chooser's form selected the account %d time(s), want 1", got)

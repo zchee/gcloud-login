@@ -32,6 +32,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -66,6 +67,7 @@ flags of run:
   --login-hint               add login_hint=<account> to the authorization URL
   --headless                 start Chrome without a window (default: true; --headless=false shows the window)
   --keep-chrome              leave a Chrome this run started open (needs --headless=false)
+  --otp-command CMD          on Google's authenticator code page, run CMD with /bin/sh -c and type the 6-8 digit code it prints (needs --password-env; default: off)
   --outline-dir DIR          write an outline of the structure of every sign-in page, without any page text or field value, into a new directory DIR/run-* (default: off)
   --password-env NAME        type the password held in the environment variable NAME on Google's password page (default: off)`
 
@@ -175,6 +177,9 @@ type runConfig struct {
 	// outlineDir is the directory that receives the page outlines; empty
 	// when --outline-dir is not given.
 	outlineDir string
+	// otpCommand prints a one-time code of the authenticator app; empty
+	// when --otp-command is not given.
+	otpCommand string
 	gcloudArgs []string
 	// passwordEnv names the environment variable that holds the password; it
 	// is empty when --password-env is not given.
@@ -298,6 +303,7 @@ func parseRun(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
 	fs.BoolVar(&cfg.headless, "headless", true, "")
 	fs.StringVar(&cfg.outlineDir, "outline-dir", "", "")
+	fs.StringVar(&cfg.otpCommand, "otp-command", "", "")
 	// Every occurrence is counted, so that a repeated flag and one given with
 	// an empty name are refused, whatever the values are, and so that the
 	// count can be compared with the arguments that name the flag.
@@ -847,6 +853,10 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		}
 	}
 
+	if r.headless && !b.HeadfulUserAgent() {
+		r.p.Say("the headless Chrome reports itself as HeadlessChrome, so Google serves it the lite sign-in pages without 2-Step Verification, and gcloud may ask to confirm that login again; if it was already running, quit it before the next run")
+	}
+
 	srv, err := handoff.Listen()
 	if err != nil {
 		r.releaseBrowser()
@@ -969,6 +979,9 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 	r.tab = tab
 	dcfg := cfg
 	dcfg.Password = password
+	if r.cfg.otpCommand != "" && password != "" {
+		dcfg.OTP = r.readOTP
+	}
 	d, err := flow.NewDriver(dcfg, tab)
 	if err != nil {
 		if r.headless {
@@ -980,6 +993,32 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 		return
 	}
 	r.work.Go(func() { r.driven <- d.Run(ctx) })
+}
+
+// otpCode is the form of a one-time code of an authenticator app.
+var otpCode = regexp.MustCompile(`^[0-9]{6,8}$`)
+
+// readOTP runs the --otp-command with /bin/sh -c and returns the code it
+// printed, without a trailing newline. The command gets no input, its
+// errors are not shown, and it is ended after 30s. Neither the code nor
+// anything else the command printed is ever printed: an output that is not a
+// code of 6 to 8 digits is refused by its form alone.
+func (r *run) readOTP(ctx context.Context) (string, error) {
+	octx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(octx, "/bin/sh", "-c", r.cfg.otpCommand)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "", errors.New("the --otp-command failed" + diag.Describe(err))
+	}
+	code := strings.TrimRight(string(out), "\r\n")
+	if !otpCode.MatchString(code) {
+		return "", errors.New("the --otp-command did not print a code of 6 to 8 digits")
+	}
+	return code, nil
 }
 
 // writeOutline writes one page outline into this run's own directory under
