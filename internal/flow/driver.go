@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/dom"
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
@@ -53,6 +55,10 @@ type Config struct {
 	// ExpectHost is the host:port of the sign-in pages: GoogleHost in
 	// production.
 	ExpectHost string
+	// ExpectScheme is the scheme of the sign-in pages, which the password is
+	// typed into only over it: https when empty, as in production. Only tests
+	// set it, to http, for stand-in pages on the loopback interface.
+	ExpectScheme string
 	// RedirectHost is the host:port of gcloud's loopback listener.
 	RedirectHost string
 	// Account is the email address whose row is clicked on the chooser.
@@ -66,6 +72,11 @@ type Config struct {
 	// login, whichever of the two read it. A tab closed after it reached
 	// gcloud's page but before any read saw it there still counts as lost.
 	Reached *atomic.Bool
+	// Password, when not empty, is the account password that the driver types
+	// once on the password page, under the conditions that Run states. The
+	// driver drops its own reference at that attempt, whatever its outcome.
+	// Watch never needs it.
+	Password string
 
 	// PollInterval, StuckAfter, NoChangeAfter and SettleTimeout default to
 	// the Default values when zero.
@@ -80,13 +91,21 @@ type Result struct {
 	// AccountClicked is true when the press on the account row was
 	// acknowledged by the browser.
 	AccountClicked bool
+	// PasswordTyped is true when Input.insertText with the password was
+	// acknowledged by the browser, whatever happened afterwards.
+	PasswordTyped bool
 	// AllowClicked is true when the press on "Allow" was acknowledged.
 	AllowClicked bool
-	// WaitedForHuman is true when a sign-in challenge was shown.
+	// WaitedForHuman is true when the driver said that it waits for the human
+	// on a sign-in challenge page. It does not say so on the password page
+	// while it waits for the outcome of its own submit there, nor after it
+	// handed the tab over on that page, which HandedOver reports.
 	WaitedForHuman bool
 	// HandedOver is true when the driver handed the tab to the human: it
 	// stopped on a page it does not know, refused or could not finish a
-	// click, or saw no change after a click. After that it clicks nothing.
+	// click, saw no change after a click, could not finish typing the
+	// password, or saw no change after it submitted the password. After that
+	// it clicks and types nothing.
 	HandedOver bool
 	// TabLost is true when the tab this run created is gone, or the browser
 	// connection is: the tab is no longer in the browser's list of tabs, or
@@ -114,6 +133,9 @@ func NewDriver(cfg Config, tab *Tab) (*Driver, error) {
 	if cfg.Say == nil {
 		cfg.Say = func(string, ...any) {}
 	}
+	if cfg.ExpectScheme == "" {
+		cfg.ExpectScheme = "https"
+	}
 	cfg.PollInterval = cmpOr(cfg.PollInterval, DefaultPollInterval)
 	cfg.StuckAfter = cmpOr(cfg.StuckAfter, DefaultStuckAfter)
 	cfg.NoChangeAfter = cmpOr(cfg.NoChangeAfter, DefaultNoChangeAfter)
@@ -134,10 +156,14 @@ func cmpOr(d, def time.Duration) time.Duration {
 // redirect that committed at the last moment counts as done.
 //
 // It clicks the account row once per run on the chooser, "Allow" once per run
-// on the consent page, and nothing anywhere else. Once it has handed the tab
-// to the human it clicks nothing more for the rest of the run, whatever page
-// follows; a sign-in challenge is not a hand-over. It never types, never sends
-// a key, never navigates the tab and never touches another tab.
+// on the consent page, and nothing anywhere else, except on the password page
+// when cfg.Password holds a password: there it makes one attempt per run, on
+// the first tick that sees that page, to click the password field, insert the
+// password and press Enter, and it types nothing anywhere else. Once it has
+// handed the tab to the human it clicks and types nothing more for the rest of
+// the run, whatever page follows; a sign-in challenge is not a hand-over.
+// Without a password it never types and never sends a key. It never navigates
+// the tab and never touches another tab.
 func (d *Driver) Run(ctx context.Context) Result {
 	var (
 		last       string // host and escaped path of the previous tick
@@ -148,20 +174,44 @@ func (d *Driver) Run(ctx context.Context) Result {
 		clickedDoc *url.URL // the page of the last click while it stays
 		clickedAt  time.Time
 		failures   int // failed reads of the tab in a row
+		// waitSaid is true once the human was told to act on the current run
+		// of sign-in challenge ticks.
+		waitSaid bool
+		// afterAccount is true while every tick since this run's
+		// acknowledged press on the account row is one that afterTick keeps.
+		afterAccount bool
+		// submitted is the password page on which the password was submitted,
+		// until the tab leaves it or the wait for that ends.
+		submitted   *url.URL
+		submittedAt time.Time
 	)
+	// ended returns the result once ctx has ended. A submit whose outcome the
+	// driver did not see yet gets its line even then, chosen after the final
+	// read of the tab by the comparison a tick makes: a tab that no longer
+	// shows the document the password was submitted on has moved on.
+	ended := func() Result {
+		u := d.final()
+		switch {
+		case submitted == nil:
+		case u != nil && !sameDoc(submitted, u):
+			d.cfg.Say("password: typed; the page moved on")
+		default:
+			d.cfg.Say("password: typed and submitted; the run ended before the page changed")
+		}
+		return d.res
+	}
 	for {
 		if ctx.Err() != nil {
-			d.final()
-			return d.res
+			return ended()
 		}
 		u, err := d.tab.URL(ctx)
 		if err != nil {
+			afterAccount = afterTick(afterAccount, tick{readFailed: true}, d.cfg.ExpectHost)
 			listed, lerr := d.tab.Listed(ctx)
 			// Whether the run ended is decided by ctx alone: a dropped
 			// connection makes the calls fail with context errors as well.
 			if ctx.Err() != nil {
-				d.final()
-				return d.res
+				return ended()
 			}
 			failures++
 			if tabLost(failures, listed, lerr) {
@@ -189,16 +239,49 @@ func (d *Driver) Run(ctx context.Context) Result {
 		if clickedDoc != nil && !sameDoc(clickedDoc, u) {
 			clickedDoc = nil
 		}
+		if st != StateHumanWait {
+			waitSaid = false
+		}
+
+		// The password page counts as directly preceded by this run's click
+		// on the account row when the chain from that click holds on the
+		// first tick that sees it; afterTick states the rule.
+		preceded := afterAccount
+		afterAccount = afterTick(afterAccount, tick{state: st, u: u, onClickedDoc: clickedDoc != nil, handedOver: d.res.HandedOver}, d.cfg.ExpectHost)
+
+		// After its submit the driver waits for the tab to leave the password
+		// page, for as long as it waits for a change after a click.
+		if submitted != nil {
+			switch {
+			case !sameDoc(submitted, u):
+				d.cfg.Say("password: typed; the page moved on")
+				submitted = nil
+			case now.Sub(submittedAt) >= d.cfg.NoChangeAfter:
+				d.front(ctx)
+				d.cfg.Say("password: typed, but the page did not move on; finish in the browser")
+				d.res.HandedOver = true
+				submitted, waitSaid = nil, true
+			}
+		}
 
 		switch st {
 		case StateDone:
 			d.cfg.Say("the login reached gcloud; the driver stops")
 			return d.res
 		case StateHumanWait:
-			d.res.WaitedForHuman = true
-			if lastState != StateHumanWait {
+			if d.cfg.Password != "" && u.Host == d.cfg.ExpectHost && u.EscapedPath() == PasswordPath {
+				switch d.enterPassword(ctx, u, preceded) {
+				case passwordSubmitted:
+					submitted, submittedAt = u, time.Now()
+				case passwordHandedOver:
+					waitSaid = true
+				}
+			}
+			if !waitSaid && submitted == nil {
 				d.front(ctx)
 				d.cfg.Say("waiting for you in Chrome: sign-in challenge")
+				d.res.WaitedForHuman = true
+				waitSaid = true
 			}
 		case StateChooser, StateConsent:
 			switch {
@@ -207,6 +290,9 @@ func (d *Driver) Run(ctx context.Context) Result {
 				clicked[st] = true
 				if d.click(ctx, st, u) {
 					clickedDoc, clickedAt = u, time.Now()
+					if st == StateChooser {
+						afterAccount = true
+					}
 				}
 			case clickedDoc != nil && time.Since(clickedAt) >= d.cfg.NoChangeAfter:
 				d.front(ctx)
@@ -226,6 +312,44 @@ func (d *Driver) Run(ctx context.Context) Result {
 			continue
 		}
 	}
+}
+
+// tick is what one tick of Run saw, as far as afterTick needs it.
+type tick struct {
+	// state and u are the class and the address of the page; they are unset
+	// when readFailed says that the tab could not be read.
+	state      State
+	u          *url.URL
+	readFailed bool
+	// onClickedDoc is true while the tab shows the document of the last
+	// acknowledged click, which the tab has not left; the driver tells
+	// documents apart by host and escaped path.
+	onClickedDoc bool
+	// handedOver is true once the tab was handed to the human.
+	handedOver bool
+}
+
+// afterTick returns whether this run's acknowledged press on the account row
+// still directly precedes the tab after the tick t, given prev, the value
+// before it; the press itself sets the value. The chain holds only while
+// every tick since the press shows one of these: the chooser document that
+// was clicked, which the tab has not left; or a page classified as other
+// whose address is not http or https, or has no host (the tab is between two
+// documents), or has the sign-in host expectHost. Every other tick clears it
+// for the rest of the run: a foreign host, any challenge page (the password
+// page included, so that the chain counts for the first tick that sees it
+// only), the consent page, the chooser again after the tab left it, gcloud's
+// page, a tick that could not read the tab, and any tick after a hand-over.
+func afterTick(prev bool, t tick, expectHost string) bool {
+	switch {
+	case !prev, t.readFailed, t.handedOver:
+		return false
+	case t.state == StateChooser:
+		return t.onClickedDoc
+	case t.state == StateOther:
+		return t.u == nil || t.u.Scheme != "http" && t.u.Scheme != "https" || t.u.Host == "" || t.u.Host == expectHost
+	}
+	return false
 }
 
 // reached records that the tab is at StateDone.
@@ -282,14 +406,20 @@ func tabLost(failures int, listed bool, listErr error) bool {
 	return (listErr == nil && !listed) || failures >= maxFailedReads
 }
 
-// final reads the tab URL once more after the run context ended.
-func (d *Driver) final() {
+// final reads the tab URL once more after the run context ended, records the
+// tab as reached when that read sees it at StateDone, and returns the address
+// it read, or nil when the read failed.
+func (d *Driver) final() *url.URL {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	u, err := d.tab.URL(ctx)
-	if err == nil && Classify(d.cfg.ExpectHost, d.cfg.RedirectHost, u) == StateDone {
+	if err != nil {
+		return nil
+	}
+	if Classify(d.cfg.ExpectHost, d.cfg.RedirectHost, u) == StateDone {
 		d.reached()
 	}
+	return u
 }
 
 // front brings the tab to the front; a failure is reported and otherwise
@@ -301,27 +431,71 @@ func (d *Driver) front(ctx context.Context) {
 }
 
 // click clicks the single visible element that the selector of st matches on
-// the page before, which was classified as st. The steps run in a fixed
-// order: bring the tab to the front, resolve the selector and inspect every
-// match, scroll into view, compute the click point, move the mouse there,
-// wait, recompute the point and require that it did not move, hit-test the
-// point, re-check the tab and its URL, check the deadline, press, release.
-// Any failed step refuses the click with one line and hands the tab to the
-// human, unless ctx ended; the click is not retried. It records the outcome in
-// the result and reports whether the press was acknowledged.
+// the page before, which was classified as st, through guardedClick. A click
+// refused at any step prints one line and hands the tab to the human, unless
+// ctx ended. It records the outcome in the result and reports whether the
+// press was acknowledged.
 func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 	kind, sel := "account row", d.accountSel
 	if st == StateConsent {
 		kind, sel = "allow button", AllowSelector
 	}
-	refuse := func(reason string) bool {
-		if ctx.Err() == nil {
-			d.cfg.Say("%s: not clicking: %s; finish in the browser", kind, reason)
+	c := d.guardedClick(ctx, kind, sel, false, before)
+	if !c.sent {
+		if c.refused != "" {
+			d.cfg.Say("%s: not clicking: %s; finish in the browser", kind, c.refused)
 			d.res.HandedOver = true
 		}
 		return false
 	}
+	return d.pressed(st, c.perr, c.rerr)
+}
+
+// clickOutcome is what guardedClick did.
+type clickOutcome struct {
+	// refused says why the click was refused before the press was sent: no
+	// mouse button event went out, although a refusal after the mouse move
+	// comes after that mouse-moved event. It is empty when the press was
+	// sent, and when ctx ended first.
+	refused string
+	// sent is true when the press was sent; perr and rerr are then the
+	// outcomes of the press and of the release.
+	sent       bool
+	perr, rerr error
+	// node is the element the press was aimed at.
+	node *chromedp.Node
+}
+
+// guardedClick clicks the single visible element that sel matches on the page
+// before. The steps run in a fixed order: bring the tab to the front, wait for
+// the document to finish loading, resolve the selector and inspect every
+// match, scroll into view, compute the click point, move the mouse there,
+// wait, recompute the point and require that it did not move, hit-test the
+// point, re-check the tab and its URL, check the deadline, press, release.
+// With field set, the one visible match must also be a form field that is
+// neither disabled nor read-only. A failed step refuses the click and sends
+// nothing more; the click is not retried. Once the press was sent, it prints
+// one line about the press and the release under the name kind.
+func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool, before *url.URL) clickOutcome {
+	refuse := func(reason string) clickOutcome {
+		if ctx.Err() != nil {
+			return clickOutcome{}
+		}
+		return clickOutcome{refused: reason}
+	}
 	d.front(ctx)
+
+	// Node ids taken before the document finished loading are unbound by the
+	// browser when it does, also the id of an element that did not change, so
+	// the element is looked up only afterwards. The wait has a limit of its
+	// own, the settle timeout from its start, and sends nothing to the page
+	// but the reads of its state.
+	loading := time.Now().Add(d.cfg.SettleTimeout)
+	for !d.loaded(ctx, before) {
+		if time.Now().After(loading) || sleep(ctx, d.cfg.PollInterval) != nil {
+			return refuse("the page did not finish loading")
+		}
+	}
 
 	// Wait a bounded time for the page to render the element. This waits
 	// for presence before the single click; it is not a retry of a click.
@@ -335,23 +509,32 @@ func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 	)
 	settle := time.Now().Add(d.cfg.SettleTimeout)
 	for {
+		// Every pass starts afresh, so that idx always indexes the checks
+		// of this pass, also after a query that failed or came back
+		// incomplete.
+		idx, visible = -1, 0
 		nodes, checks, complete, err = d.query(ctx, sel)
 		if err == nil && complete {
 			idx, visible = onlyVisible(checks)
 		}
-		if err != nil || idx >= 0 || time.Now().After(settle) || sleep(ctx, d.cfg.PollInterval) != nil {
+		ready := idx >= 0 && (!field || !checks[idx].Disabled && !checks[idx].ReadOnly)
+		if err != nil || ready || time.Now().After(settle) || sleep(ctx, d.cfg.PollInterval) != nil {
 			break
 		}
 	}
 	switch {
 	case ctx.Err() != nil:
-		return false
+		return clickOutcome{}
 	case err != nil:
 		return refuse("the selector query failed" + diag.Describe(err))
 	case !complete:
 		return refuse("could not inspect every matched element")
 	case idx < 0:
 		return refuse(fmt.Sprintf("%d element(s) matched, %d visible; need exactly one visible", len(nodes), visible))
+	case field && checks[idx].Disabled:
+		return refuse("the field is disabled")
+	case field && checks[idx].ReadOnly:
+		return refuse("the field is read-only")
 	}
 	node := nodes[idx]
 
@@ -375,7 +558,7 @@ func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 		return refuse("moving the mouse failed" + diag.Describe(err))
 	}
 	if sleep(ctx, hoverWait) != nil {
-		return false
+		return clickOutcome{}
 	}
 	x, y, inside, err := d.clickPoint(ctx, node)
 	switch {
@@ -409,7 +592,7 @@ func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 		return refuse("the page changed before the click")
 	}
 	if ctx.Err() != nil {
-		return false
+		return clickOutcome{}
 	}
 	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
 		return refuse("too close to the overall deadline")
@@ -434,8 +617,280 @@ func (d *Driver) click(ctx context.Context, st State, before *url.URL) bool {
 	default:
 		d.cfg.Say("%s: clicked", kind)
 	}
-	return d.pressed(st, perr, rerr)
+	return clickOutcome{sent: true, perr: perr, rerr: rerr, node: node}
 }
+
+// passwordOutcome is what the one password attempt of a run did.
+type passwordOutcome int
+
+const (
+	// passwordNotTyped: nothing was typed and the tab was not handed over,
+	// so the driver waits for the human on the page as it does without a
+	// password.
+	passwordNotTyped passwordOutcome = iota
+	// passwordSubmitted: the password was typed and Enter was sent.
+	passwordSubmitted
+	// passwordHandedOver: the tab was handed to the human during the attempt.
+	passwordHandedOver
+)
+
+// enterKey is the Enter key, down and up, as a US keyboard sends it; the text
+// "\r" on the key down is what makes the page see a key press that submits.
+var enterKey = [2]input.DispatchKeyEventParams{
+	{Type: input.DispatchKeyEventTypeKeyDown, Key: "Enter", Code: "Enter", Text: "\r", UnmodifiedText: "\r", WindowsVirtualKeyCode: 13, NativeVirtualKeyCode: 13},
+	{Type: input.DispatchKeyEventTypeKeyUp, Key: "Enter", Code: "Enter", WindowsVirtualKeyCode: 13, NativeVirtualKeyCode: 13},
+}
+
+// enterPassword makes the run's one attempt to type the password on the
+// password page u, which this tick read from the browser: u has the sign-in
+// host and exactly PasswordPath. preceded says whether this run's click on the
+// account row directly preceded the page, by the rule of afterTick. The
+// attempt uses up the password whatever its outcome.
+//
+// Nothing is typed unless the tab was not handed over before, preceded holds,
+// and the guarded click on the password field succeeds, which requires a
+// document that finished loading within the settle timeout, exactly one
+// visible password field that is neither disabled nor read-only and that
+// passes the hit test, the tab still at u, and the press margin before the
+// deadline. After the click the tab must still be at u; the field must have
+// the focus, be neither disabled nor read-only, and be empty; the main frame
+// that the browser reports must be the password page of the sign-in origin
+// (scheme, host and exact path) with the document in which the field was
+// checked; and the margin must still be left. Then Input.insertText inserts
+// the password. Before the Enter key, the main frame is checked again in the
+// same way; the field must still be the focused, enabled, writable password
+// field and hold as many UTF-16 code units as the password, so that a partial
+// or empty password is never submitted; and the margin must still be left.
+// Then one Enter key press goes to the tab.
+//
+// A condition that fails before the text was inserted prints "password: not
+// typed" with the reason and leaves the human to it as on any challenge page.
+// A failed press or release of the click, and any failure from the insertion
+// on, hands the tab to the human. Once the text was inserted, every outcome
+// prints its line, also after ctx has ended.
+//
+// No error message of the DevTools calls is ever printed: they come from the
+// browser and could quote what was sent. Only the Go type of an error is.
+func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) passwordOutcome {
+	pw := d.cfg.Password
+	d.cfg.Password = ""
+	notTyped := func(reason string) passwordOutcome {
+		if ctx.Err() == nil {
+			d.cfg.Say("password: not typed: %s", reason)
+		}
+		return passwordNotTyped
+	}
+	switch {
+	case d.res.HandedOver:
+		return notTyped("the tab was handed to you earlier in this run")
+	case !preceded:
+		return notTyped("this run's click on the account row did not directly precede the page")
+	}
+
+	c := d.guardedClick(ctx, "password field", PasswordSelector, true, u)
+	switch {
+	case !c.sent && c.refused == "":
+		return passwordNotTyped
+	case !c.sent:
+		return notTyped(c.refused)
+	case c.perr != nil || c.rerr != nil:
+		// The click's own line said what failed. The page may have taken the
+		// click, or the button may still be held, as after any other click.
+		d.res.HandedOver = true
+		return passwordHandedOver
+	}
+
+	now, err := d.tab.URL(ctx)
+	switch {
+	case err != nil:
+		return notTyped("the tab cannot be re-checked after the click" + diag.Describe(err))
+	case !sameDoc(u, now):
+		return notTyped("the page changed after the click")
+	}
+	f, err := inWorld[*fieldCheck](ctx, d, c.node, focusJS)
+	switch {
+	case err != nil:
+		return notTyped("the field cannot be checked after the click" + diag.Describe(err))
+	case f == nil || !f.Focused:
+		return notTyped("the field does not have the focus after the click")
+	case f.Disabled:
+		return notTyped("the field is disabled after the click")
+	case f.ReadOnly:
+		return notTyped("the field is read-only after the click")
+	case !f.Empty:
+		return notTyped("the field is not empty")
+	}
+	// The document in which the field was checked, as ensureWorld read it.
+	loader := d.world.loader
+	same, err := d.passwordFrame(ctx, loader)
+	switch {
+	case ctx.Err() != nil:
+		return passwordNotTyped
+	case err != nil:
+		return notTyped("the main frame cannot be read" + diag.Describe(err))
+	case !same:
+		return notTyped("the main frame is not the password page of the sign-in origin")
+	}
+	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
+		return notTyped("too close to the overall deadline after the click")
+	}
+
+	n := 0
+	for _, r := range pw {
+		n += utf16.RuneLen(r)
+	}
+	ictx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	err = dispatch(ictx, input.InsertText, input.InsertTextParams{Text: pw})
+	cancel()
+	// From here on the text may be in the field, so every outcome hands the
+	// tab over and prints its line, also once ctx has ended.
+	stop := func(format string, args ...any) passwordOutcome {
+		d.res.HandedOver = true
+		if ctx.Err() == nil {
+			d.front(ctx)
+		}
+		d.cfg.Say(format, args...)
+		return passwordHandedOver
+	}
+	switch {
+	case interrupted(err):
+		return stop("password: typing outcome unknown, interrupted during dispatch")
+	case err != nil:
+		return stop("password: typing failed%s; finish in the browser", diag.Describe(err))
+	}
+	d.res.PasswordTyped = true
+	const (
+		ended     = "password: typed; the run ended before Enter was sent"
+		frameGone = "password: typed, but the main frame is no longer the password page of the sign-in origin; no Enter sent; finish in the browser"
+	)
+
+	same, err = d.passwordFrame(ctx, loader)
+	switch {
+	case ctx.Err() != nil:
+		return stop(ended)
+	case err != nil:
+		return stop("password: typed, but the main frame cannot be read%s; no Enter sent; finish in the browser", diag.Describe(err))
+	case !same:
+		return stop(frameGone)
+	}
+	// Only the length goes into the page, and only a boolean comes back. The
+	// world the check ran in must still belong to the document read above: a
+	// document that committed after the main-frame check is caught here even
+	// when the field could still be resolved.
+	took, err := inWorld[bool](ctx, d, c.node, tookJS, n)
+	switch {
+	case ctx.Err() != nil:
+		return stop(ended)
+	case err != nil:
+		return stop("password: typed, but the field cannot be checked%s; no Enter sent; finish in the browser", diag.Describe(err))
+	case d.world.loader != loader:
+		return stop(frameGone)
+	case !took:
+		return stop("password: the field did not take the typed text; no Enter sent; finish in the browser")
+	}
+	// The press is attempted only while the run lasts. This is the last check
+	// of the run's end before it, and it comes before the deadline check, so
+	// that a run that ended at its deadline says that it ended rather than
+	// that too little time was left. When the run has ended by this check,
+	// neither the press nor its release is sent. A run that ends after it can
+	// still have the press written to the tab, and the release then follows.
+	if ctx.Err() != nil {
+		return stop(ended)
+	}
+	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
+		return stop("password: typed, but too close to the overall deadline to send Enter; finish in the browser")
+	}
+
+	kctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	kerr := dispatch(kctx, input.DispatchKeyEvent, enterKey[0])
+	cancel()
+	// The press was attempted, so it may have reached the page even when its
+	// call failed or was cut short: as with the mouse button, the key is
+	// released after every attempted press, whatever its outcome, on a time
+	// limit of its own that does not end with ctx.
+	uctx, cancel := context.WithTimeout(d.tab.ctx, callTimeout)
+	uerr := dispatch(uctx, input.DispatchKeyEvent, enterKey[1])
+	cancel()
+	switch {
+	case interrupted(kerr):
+		return stop("password: typed, Enter outcome unknown, interrupted during dispatch")
+	case kerr != nil:
+		return stop("password: typed, sending Enter failed%s; finish in the browser", diag.Describe(kerr))
+	case uerr != nil:
+		return stop("password: typed, Enter sent, releasing the key failed%s; finish in the browser", diag.Describe(uerr))
+	}
+	d.cfg.Say("password: typed and submitted")
+	return passwordSubmitted
+}
+
+// errNoMainFrame reports an answer to Page.getFrameTree that holds no main
+// frame.
+var errNoMainFrame = errors.New("no main frame in the frame tree")
+
+// passwordFrame reads the tab's main frame with Page.getFrameTree and reports
+// whether it is the password page of the sign-in origin in the document that
+// loader names: security origin ExpectScheme://ExpectHost, an address with
+// that scheme and host and exactly PasswordPath, and that loader. The browser
+// can report the address and the loader of a navigation that has started but
+// not committed yet, which then does not match: this check is meant to fail
+// whenever the tab may not show the field that was checked. An answer without
+// a main frame is an error, as a failed read is.
+func (d *Driver) passwordFrame(ctx context.Context, loader cdp.LoaderID) (bool, error) {
+	fctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	defer cancel()
+	f, err := chromedp.Run(fctx, func(ctx context.Context, t *chromedp.Target) (*cdp.Frame, error) {
+		tree, err := cdp.Call(ctx, t, page.GetFrameTree, cdp.Empty{})
+		switch {
+		case err != nil:
+			return nil, err
+		case tree.FrameTree == nil || tree.FrameTree.Frame == nil:
+			return nil, errNoMainFrame
+		}
+		return tree.FrameTree.Frame, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	fu, err := url.Parse(f.URL)
+	return err == nil && f.LoaderID == loader && f.SecurityOrigin == d.cfg.ExpectScheme+"://"+d.cfg.ExpectHost &&
+		fu.Scheme == d.cfg.ExpectScheme && fu.Host == d.cfg.ExpectHost && fu.EscapedPath() == PasswordPath, nil
+}
+
+// dispatch sends one command of the Input domain to the tab of ctx.
+func dispatch[P any](ctx context.Context, cmd cdp.Command[P, cdp.Empty], params P) error {
+	return chromedp.Do(ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		_, err := cdp.Call(ctx, t, cmd, params)
+		return err
+	}))
+}
+
+// fieldCheck is what focusJS reports about the password field.
+type fieldCheck struct {
+	Focused  bool `json:"focused"`
+	Disabled bool `json:"disabled"`
+	ReadOnly bool `json:"readOnly"`
+	Empty    bool `json:"empty"`
+}
+
+// focusJS runs in the isolated world with this bound to the password field.
+// It reports whether the field is the focused element of its document or
+// shadow root, still connected and still of type password; whether it is
+// disabled, which :disabled also says of a field inside a disabled fieldset,
+// or read-only; and whether its value is empty. The value itself never leaves
+// the page.
+const focusJS = `function() {
+  const focused = this.isConnected && this.getRootNode().activeElement === this && this.type === 'password';
+  return {focused, disabled: this.matches(':disabled'), readOnly: this.readOnly === true, empty: this.value.length === 0};
+}`
+
+// tookJS runs in the isolated world with this bound to the password field and
+// n the length of the password in UTF-16 code units. It reports whether the
+// field is still the focused password field, neither disabled nor read-only,
+// and its value has exactly n code units. The value itself never leaves the
+// page.
+const tookJS = `function(n) {
+  return this.isConnected && this.getRootNode().activeElement === this && this.type === 'password' && !this.matches(':disabled') && !this.readOnly && this.value.length === n;
+}`
 
 // pressed records in the result a press on the page st whose dispatch ended
 // with perr and whose release ended with rerr, and reports whether the press
@@ -458,12 +913,15 @@ func (d *Driver) pressed(st State, perr, rerr error) bool {
 }
 
 // nodeCheck is what the isolated world reports about one matched element:
-// its bounding box size and its own computed visibility and display.
+// its bounding box size, its own computed visibility and display, and whether
+// it is a disabled or a read-only form control.
 type nodeCheck struct {
 	W          float64 `json:"w"`
 	H          float64 `json:"h"`
 	Visibility string  `json:"visibility"`
 	Display    string  `json:"display"`
+	Disabled   bool    `json:"disabled"`
+	ReadOnly   bool    `json:"readOnly"`
 }
 
 // visible reports whether the element has a non-empty box and is rendered.
@@ -531,11 +989,13 @@ func inQuad(q dom.Quad, x, y float64) bool {
 }
 
 // inspectJS runs in the isolated world with this bound to a matched element
-// and reads its bounding box and its own computed visibility and display.
+// and reads its bounding box, its own computed visibility and display, and
+// whether it is a disabled form control, which :disabled also says of a
+// control inside a disabled fieldset, or a read-only one.
 const inspectJS = `function() {
   const r = this.getBoundingClientRect();
   const cs = getComputedStyle(this);
-  return {w: r.width, h: r.height, visibility: cs.visibility, display: cs.display};
+  return {w: r.width, h: r.height, visibility: cs.visibility, display: cs.display, disabled: this.matches(':disabled'), readOnly: this.readOnly === true};
 }`
 
 // query returns the elements that match sel and, for each, what inspectJS
@@ -658,27 +1118,37 @@ type hitResult struct {
 // hitTest runs hitTestJS on the element at (x, y) in the isolated world. No
 // script runs in the page's main world.
 func (d *Driver) hitTest(ctx context.Context, node *chromedp.Node, x, y float64) (*hitResult, error) {
-	hctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
-	defer cancel()
-	res, err := chromedp.Run(hctx, func(ctx context.Context, t *chromedp.Target) (*hitResult, error) {
-		id, err := d.ensureWorld(ctx, t)
-		if err != nil {
-			return nil, err
-		}
-		// Best effort: the handle lives in the driver's own world only.
-		defer func() {
-			_, _ = cdp.Call(ctx, t, runtime.ReleaseObjectGroup, runtime.ReleaseObjectGroupParams{ObjectGroup: worldName})
-		}()
-		return callOnNode[*hitResult](ctx, t, id, node, hitTestJS, x, y)
-	})
+	res, err := inWorld[*hitResult](ctx, d, node, hitTestJS, x, y)
 	if err != nil {
-		d.world = isolatedWorld{}
 		return nil, err
 	}
 	if res == nil {
 		return nil, errors.New("no hit test result")
 	}
 	return res, nil
+}
+
+// inWorld calls fn with args on node in the driver's isolated world of the
+// tab's current document. No script runs in the page's main world.
+func inWorld[T any](ctx context.Context, d *Driver, node *chromedp.Node, fn string, args ...any) (T, error) {
+	wctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	defer cancel()
+	res, err := chromedp.Run(wctx, func(ctx context.Context, t *chromedp.Target) (T, error) {
+		id, err := d.ensureWorld(ctx, t)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		// Best effort: the handle lives in the driver's own world only.
+		defer func() {
+			_, _ = cdp.Call(ctx, t, runtime.ReleaseObjectGroup, runtime.ReleaseObjectGroupParams{ObjectGroup: worldName})
+		}()
+		return callOnNode[T](ctx, t, id, node, fn, args...)
+	})
+	if err != nil {
+		d.world = isolatedWorld{}
+	}
+	return res, err
 }
 
 // isolatedWorld caches one isolated world per document of the top frame.
@@ -694,8 +1164,11 @@ type isolatedWorld struct {
 // globals, and it does not depend on the Runtime domain.
 func (d *Driver) ensureWorld(ctx context.Context, t *chromedp.Target) (runtime.ExecutionContextID, error) {
 	tree, err := cdp.Call(ctx, t, page.GetFrameTree, cdp.Empty{})
-	if err != nil {
+	switch {
+	case err != nil:
 		return 0, err
+	case tree.FrameTree == nil || tree.FrameTree.Frame == nil:
+		return 0, errNoMainFrame
 	}
 	f := tree.FrameTree.Frame
 	if d.world.id == 0 || d.world.frame != f.ID || d.world.loader != f.LoaderID {
@@ -707,6 +1180,46 @@ func (d *Driver) ensureWorld(ctx context.Context, t *chromedp.Target) (runtime.E
 	}
 	return d.world.id, nil
 }
+
+// loaded reports whether the document of the page before has finished
+// loading: document.readyState is "complete" and document.URL has the host
+// and path of before, both read in one evaluation in the driver's isolated
+// world of the tab's current document. The address is read together with the
+// state because a tab that is still navigating to before answers for its
+// previous document, which is already complete. No script runs in the page's
+// main world. A read that fails, or that comes from another document, counts
+// as not complete, and the next read looks the world up afresh.
+func (d *Driver) loaded(ctx context.Context, before *url.URL) bool {
+	lctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	defer cancel()
+	doc, err := chromedp.Run(lctx, func(ctx context.Context, t *chromedp.Target) (docState, error) {
+		id, err := d.ensureWorld(ctx, t)
+		if err != nil {
+			return docState{}, err
+		}
+		return chromedp.Evaluate[docState](docStateJS, func(p *runtime.EvaluateParams) {
+			p.ContextID = id
+		})(ctx, t)
+	})
+	var u *url.URL
+	if err == nil {
+		u, err = url.Parse(doc.URL)
+	}
+	if err != nil || !sameDoc(before, u) {
+		d.world = isolatedWorld{}
+		return false
+	}
+	return doc.State == "complete"
+}
+
+// docState is what docStateJS reads about the document.
+type docState struct {
+	State string `json:"state"`
+	URL   string `json:"url"`
+}
+
+// docStateJS reads the document's readyState and its address.
+const docStateJS = `({state: document.readyState, url: document.URL})`
 
 // sleep waits for d or until ctx is done.
 func sleep(ctx context.Context, d time.Duration) error {

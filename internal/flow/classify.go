@@ -1,7 +1,9 @@
 // Package flow drives the tab of a gcloud login: it reads the tab URL,
 // classifies the page from its host and escaped path only, clicks the account
 // row on the account chooser and "Allow" on the consent page, and leaves every
-// other page, above all a password or 2-Step Verification page, to the human.
+// other page, above all a 2-Step Verification page, to the human. The password
+// page is left to the human too, unless the driver was given the password;
+// then it types it there once, under the conditions that Driver.Run states.
 package flow
 
 import (
@@ -23,7 +25,8 @@ const (
 	// the account.
 	StateChooser State = "chooser"
 	// StateHumanWait is a sign-in challenge such as a password or 2-Step
-	// Verification page; the driver waits and never acts.
+	// Verification page; the driver waits for the human. The one exception is
+	// the password page, where a driver given the password types it once.
 	StateHumanWait State = "human-wait"
 	// StateConsent is the OAuth consent page; the driver clicks "Allow".
 	StateConsent State = "consent"
@@ -44,6 +47,8 @@ const (
 	ChooserPath     = "/v3/signin/accountchooser"
 	ChallengePrefix = "/v3/signin/challenge/"
 	ConsentPath     = "/signin/oauth/v3/consent"
+	// PasswordPath is the challenge page that asks for the account password.
+	PasswordPath = "/v3/signin/challenge/pwd"
 	// SuccessHost and SuccessPath name the page gcloud's loopback handler
 	// redirects the browser to after it received the authorization code.
 	SuccessHost = "docs.cloud.google.com"
@@ -53,6 +58,8 @@ const (
 	// alike, so the id of the wrapper is what tells them apart in any UI
 	// language.
 	AllowSelector = "#submit_approve_access button"
+	// PasswordSelector matches the password field of the password page.
+	PasswordSelector = `input[type="password"]`
 )
 
 // Classify returns the state of a tab at u. expectHost is the host:port of the

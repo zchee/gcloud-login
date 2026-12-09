@@ -99,7 +99,12 @@ func (t *Tab) Detach() {
 }
 
 // URL reads the tab URL with Target.getTargetInfo on the browser connection.
-// It runs nothing in the page. The URL changes only when a document commits.
+// It runs nothing in the page. The URL is the address the browser shows for
+// the tab, which is not always that of the document in it: while a navigation
+// that the browser started is pending, such as the first load of a new tab,
+// it is already the new address, and after a script of the page started a
+// navigation it can still be the old address while the main frame that
+// Page.getFrameTree reports already has the new one.
 func (t *Tab) URL(ctx context.Context) (*url.URL, error) {
 	cctx, cancel := linked(ctx, t.bctx, callTimeout)
 	defer cancel()
