@@ -1,0 +1,32 @@
+#!/bin/sh
+# Runs gcloud-login unattended, for the LaunchAgent in this directory.
+#
+# The password comes from the login keychain, where it was stored with
+#
+#   security add-generic-password -s gcloud-login -a you@example.com -T /usr/bin/security -w
+#
+# and the code of the authenticator app from OTP_COMMAND, for example
+# rsc.io/2fa. Edit the four settings below before installing the script.
+set -eu
+
+# ACCOUNT is the Google account to log in as.
+ACCOUNT='you@example.com'
+# KEYCHAIN_SERVICE is the service name the password is stored under.
+KEYCHAIN_SERVICE='gcloud-login'
+# OTP_COMMAND prints the current code of the authenticator app.
+OTP_COMMAND='2fa google'
+# launchd starts the job with PATH=/usr/bin:/bin:/usr/sbin:/sbin, which holds
+# neither gcloud-login, gcloud nor the OTP command. gcloud-login passes this
+# PATH on to gcloud and to OTP_COMMAND.
+PATH="$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+# The password stays in a shell variable that is not exported, and is given
+# only to the one command that names it with --password-env, which removes it
+# from its environment before it starts anything. A failed read stops here.
+password="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$ACCOUNT" -w)"
+
+GCLOUD_LOGIN_PASSWORD="$password" gcloud-login run \
+	--account "$ACCOUNT" \
+	--password-env GCLOUD_LOGIN_PASSWORD \
+	--otp-command "$OTP_COMMAND"

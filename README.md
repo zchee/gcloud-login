@@ -326,6 +326,92 @@ the phone prompt for the authenticator app and types its code (see the flag
 under "Usage"); any other challenge stays yours. The lines the tool prints
 tell the possible outcomes apart (see "When something goes wrong").
 
+### Running on a schedule with launchd
+
+With `--password-env` and `--otp-command` a run needs nobody, so it can run
+on a schedule. On macOS use a LaunchAgent rather than cron: a LaunchAgent
+runs in your login session, where `security` can read the login keychain,
+and a run whose time passed while the Mac slept starts once on wake.
+`examples/launchd` holds a script that reads the password from the keychain
+and a LaunchAgent that runs it at load, at every login and every three hours.
+
+Before you do this, know what it means: the password (in the keychain) and
+the secret of the authenticator app (in the file the OTP command reads, such
+as `~/.2fa` for `rsc.io/2fa`) are then on the same Mac, so for anyone who
+gets your account on that Mac, 2-Step Verification is one step. Check that
+the policy of the account allows that.
+
+1. Store the password in the login keychain. `-w` last makes `security` ask
+   for it, so it is not in your shell history; `-T /usr/bin/security` lets
+   the script read it without a dialog:
+
+   ```sh
+   security add-generic-password -s gcloud-login -a you@example.com -T /usr/bin/security -w
+   ```
+
+2. Copy the script, set `ACCOUNT`, `KEYCHAIN_SERVICE`, `OTP_COMMAND` and
+   `PATH` at its top (`PATH` must hold the directories of `gcloud-login`,
+   `gcloud` and the OTP command, since launchd starts the job with
+   `/usr/bin:/bin:/usr/sbin:/sbin` only), and make it executable:
+
+   ```sh
+   mkdir -p ~/.local/bin && cp examples/launchd/gcloud-login-scheduled ~/.local/bin/ && chmod 700 ~/.local/bin/gcloud-login-scheduled
+   ```
+
+   Run it once by hand; it must end with the summary line and exit code 0:
+
+   ```sh
+   ~/.local/bin/gcloud-login-scheduled
+   ```
+
+3. Copy the LaunchAgent and replace `/Users/you` in it with your home
+   directory; launchd expands neither `~` nor `$HOME`:
+
+   ```sh
+   cp examples/launchd/com.github.zchee.gcloud-login.plist ~/Library/LaunchAgents/
+   ```
+
+4. Load it. `RunAtLoad` starts the first run at once:
+
+   ```sh
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.github.zchee.gcloud-login.plist
+   ```
+
+   launchd reads the file only when it loads it: after an edit, unload it
+   with `launchctl bootout "gui/$(id -u)/com.github.zchee.gcloud-login"`
+   and load it again. The same `bootout` stops the schedule.
+
+To run the job now, outside the schedule:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/com.github.zchee.gcloud-login"
+```
+
+The job's output is discarded. `launchctl print
+"gui/$(id -u)/com.github.zchee.gcloud-login"` shows the `last exit code`: 0
+for a login that finished, 1 for a failure of the tool itself (the timeout
+included), 2 for a refused command line or a profile in use by another run,
+130 for an interrupted run, and otherwise gcloud's own code. To keep the
+output, add `StandardOutPath` and `StandardErrorPath` keys with the absolute
+path of a log file to the LaunchAgent; launchd appends to it on every run and
+never trims it, so add an entry for it under `/etc/newsyslog.d` as well, for
+example `/Users/you/Library/Logs/gcloud-login.log  you:staff  600  5  1024  *  NJ`.
+
+Notes:
+
+- The job runs only while you are logged in. `RunAtLoad` also starts a run
+  at every login, which can come right before or after a scheduled one; a
+  run that starts while another one uses the profile exits with code 2 and
+  does nothing.
+- Each run is a fresh sign-in with the password and a code. Google can treat
+  frequent sign-ins as suspicious and ask for more, which stops an
+  unattended run; schedule no more runs than the reauthentication interval
+  of the account (the Google Cloud session control of Google Workspace)
+  calls for.
+- Under launchd gcloud's standard input is `/dev/null`. Check with the
+  manual run in step 2 and with `kickstart` that gcloud does not stop at a
+  prompt.
+
 ## How it works
 
 1. `run` takes the profile lock, then checks the debug port. When something
