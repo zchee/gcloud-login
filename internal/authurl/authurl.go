@@ -270,15 +270,6 @@ func Redact(u *url.URL) string {
 	return u.Host + strings.ReplaceAll(u.EscapedPath(), "@", "%40")
 }
 
-// RedactString parses raw and returns Redact of it, or "<unparsable-url>".
-func RedactString(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "<unparsable-url>"
-	}
-	return Redact(u)
-}
-
 // IsLoopback reports whether host, without a port, is localhost or a
 // loopback IP address.
 func IsLoopback(host string) bool {

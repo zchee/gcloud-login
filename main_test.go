@@ -1400,7 +1400,7 @@ func (s *loginSite) closeTab(t *testing.T, prefix string) {
 		}
 	}
 	if len(login) != 1 {
-		t.Fatalf("found %d tab(s) at %s, want 1", len(login), authurl.RedactString(prefix))
+		t.Fatalf("found %d tab(s) under the prefix %q, want 1", len(login), prefix)
 	}
 	if err := b.CloseTab(ctx, login[0]); err != nil {
 		t.Fatalf("CloseTab: %v", err)

@@ -432,12 +432,12 @@ func TestRedact(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := RedactString(tt.raw)
+			got := Redact(mustURL(t, tt.raw))
 			if diff := gocmp.Diff(tt.want, got); diff != "" {
-				t.Errorf("RedactString(%q) mismatch (-want +got):\n%s", tt.raw, diff)
+				t.Errorf("Redact(%q) mismatch (-want +got):\n%s", tt.raw, diff)
 			}
 			if strings.ContainsAny(got, "?#@") || strings.Contains(got, canary) {
-				t.Errorf("RedactString(%q) = %q leaks a query, fragment, userinfo or canary", tt.raw, got)
+				t.Errorf("Redact(%q) = %q leaks a query, fragment, userinfo or canary", tt.raw, got)
 			}
 		})
 	}
@@ -446,9 +446,6 @@ func TestRedact(t *testing.T) {
 func TestRedactNil(t *testing.T) {
 	if got := Redact(nil); got != "<no-url>" {
 		t.Errorf("Redact(nil) = %q, want %q", got, "<no-url>")
-	}
-	if got := RedactString("http://[::1"); got != "<unparsable-url>" {
-		t.Errorf("RedactString of an unparsable URL = %q, want %q", got, "<unparsable-url>")
 	}
 }
 
