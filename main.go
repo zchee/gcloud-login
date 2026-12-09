@@ -1,7 +1,8 @@
 // Command gcloud-login runs `gcloud auth login --update-adc` and clicks the
 // account row and the consent "Allow" button for the user in a dedicated
-// Chrome, over the Chrome DevTools Protocol. Password and 2-Step
-// Verification pages are left to the user.
+// Chrome, over the Chrome DevTools Protocol. 2-Step Verification pages are
+// left to the user, and so is the password page unless --password-env names an
+// environment variable that holds the password.
 //
 // Usage:
 //
@@ -36,6 +37,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/target"
 
@@ -60,7 +63,8 @@ flags of run:
   --gcloud PATH              gcloud executable (default: gcloud from PATH)
   --timeout DURATION         overall time limit (default: 15m)
   --login-hint               add login_hint=<account> to the authorization URL
-  --keep-chrome              leave a Chrome this run started open`
+  --keep-chrome              leave a Chrome this run started open
+  --password-env NAME        type the password held in the environment variable NAME on Google's password page (default: off)`
 
 // Exit codes of the program itself; otherwise it exits with gcloud's code.
 const (
@@ -157,10 +161,107 @@ type runConfig struct {
 	loginHint   bool
 	keepChrome  bool
 	gcloudArgs  []string
+	// passwordEnv names the environment variable that holds the password; it
+	// is empty when --password-env is not given.
+	passwordEnv string
 }
 
 // errUsage reports a command line the flag package refused.
 var errUsage = errors.New("usage")
+
+// Refusals of --password-env. No text repeats a value of the command line,
+// which may be the password itself passed by mistake.
+var (
+	// errPasswordEnvName reports a value that is not a plain environment
+	// variable name.
+	errPasswordEnvName = errors.New("--password-env takes the name of an environment variable (letters, digits and _, not starting with a digit), not the password")
+	// errPasswordEnvPlace reports an argument that names the flag, in the
+	// spelling namesFlag accepts, but that the flag package did not take as
+	// the flag: the flag among the arguments that go to gcloud, where flag
+	// parsing has stopped, the flag taken as the value of another flag, a
+	// mistyped dash, case or separator, or any other argument that contains
+	// the name. The run would neither read nor remove the variable, and every
+	// child would inherit it. It also reports a variable name that names the
+	// flag, which the count of arguments misses when it is joined to the flag
+	// with =.
+	errPasswordEnvPlace = errors.New("--password-env must be a flag of run on its own, before gcloud's arguments and before --, and no other argument, not even the variable's name, may contain password-env in any case or with any separator")
+	// errPasswordEnvTwice reports the flag given more than once.
+	errPasswordEnvTwice = errors.New("--password-env may be given only once")
+	// errPasswordEnvRunEnv reports a name in runEnv.
+	errPasswordEnvRunEnv = errors.New("--password-env names a variable that the run itself uses (" + strings.Join(runEnv, ", ") + "); keep the password in a variable of its own")
+)
+
+// checkPasswordEnv checks --password-env: name is its last value, given the
+// number of times the flag package took it as the flag, and args all the
+// arguments of run. Every argument that names the flag, as namesFlag decides,
+// must be one that the flag package took as the flag: one rule for the flag
+// among gcloud's arguments or after --, taken as the value of another flag,
+// written with a mistyped dash, case or separator, or any argument that
+// merely contains the name. The name of the variable must not name the flag
+// either. It returns nil when no argument names the flag.
+func checkPasswordEnv(name string, given int, args []string) error {
+	named := 0
+	for _, arg := range args {
+		if namesFlag(arg) {
+			named++
+		}
+	}
+	switch {
+	case named != given:
+		return errPasswordEnvPlace
+	case given > 1:
+		return errPasswordEnvTwice
+	case given == 0:
+		return nil
+	case namesFlag(name):
+		// --password-env=NAME is one argument, counted once above, so a name
+		// that names the flag would pass the count in that form only.
+		return errPasswordEnvPlace
+	case !envName(name):
+		return errPasswordEnvName
+	case slices.Contains(runEnv, name):
+		return errPasswordEnvRunEnv
+	}
+	return nil
+}
+
+// namesFlag reports whether arg names --password-env in any spelling: after
+// reading every full-width character (U+FF01 to U+FF5E, which a Japanese,
+// Chinese or Korean input method types) as its ASCII counterpart,
+// lower-casing it and dropping every character other than the letters a-z and
+// the digits, it contains "passwordenv". So a wrong case, an underscore,
+// another hyphen between the words or full-width characters count as well as
+// the flag's own spelling.
+func namesFlag(arg string) bool {
+	folded := strings.Map(func(r rune) rune {
+		if '\uff01' <= r && r <= '\uff5e' {
+			r -= 0xfee0
+		}
+		r = unicode.ToLower(r)
+		if 'a' <= r && r <= 'z' || '0' <= r && r <= '9' {
+			return r
+		}
+		return -1
+	}, arg)
+	return strings.Contains(folded, "passwordenv")
+}
+
+// envName reports whether name is a plain environment variable name: ASCII
+// letters, digits and underscores, not starting with a digit.
+func envName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		switch c := name[i]; {
+		case c == '_', 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case '0' <= c && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // parseRun parses the flags of run. It prints nothing.
 func parseRun(args []string) (runConfig, error) {
@@ -180,8 +281,20 @@ func parseRun(args []string) (runConfig, error) {
 	fs.DurationVar(&cfg.timeout, "timeout", 15*time.Minute, "")
 	fs.BoolVar(&cfg.loginHint, "login-hint", false, "")
 	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
+	// Every occurrence is counted, so that a repeated flag and one given with
+	// an empty name are refused, whatever the values are, and so that the
+	// count can be compared with the arguments that name the flag.
+	passwordEnvs := 0
+	fs.Func("password-env", "", func(name string) error {
+		passwordEnvs++
+		cfg.passwordEnv = name
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return cfg, errUsage
+	}
+	if err := checkPasswordEnv(cfg.passwordEnv, passwordEnvs, args); err != nil {
+		return cfg, err
 	}
 	cfg.gcloudArgs = fs.Args()
 	if len(cfg.gcloudArgs) == 0 {
@@ -210,6 +323,9 @@ type run struct {
 	tabUnknown bool
 	tab        *flow.Tab
 	result     flow.Result
+	// password is held from the start of the run until openTab hands it to
+	// the driver.
+	password string
 	// tabLost is true when the run was aborted because the tab or the
 	// browser connection was lost.
 	tabLost bool
@@ -279,6 +395,10 @@ func runCmd(args []string, p *diag.Printer, stderr io.Writer) int {
 		}
 		return exitUsage
 	}
+	password, code := takePassword(cfg.passwordEnv, p)
+	if code != 0 {
+		return code
+	}
 	if err := chrome.CheckPort(cfg.port); err != nil {
 		p.Say("%s", err.Error())
 		return exitUsage
@@ -313,6 +433,7 @@ func runCmd(args []string, p *diag.Printer, stderr io.Writer) int {
 	ctx, cancel := context.WithCancel(tctx)
 	defer cancel()
 	r := newRun(cfg, p)
+	r.password = password
 	var got os.Signal
 	sigSeen := make(chan struct{})
 	sigDone := make(chan struct{})
@@ -356,6 +477,36 @@ func runCmd(args []string, p *diag.Printer, stderr io.Writer) int {
 		return exitUsage
 	}
 	return r.execute(ctx, gcloudPath, signalled, func() os.Signal { return got })
+}
+
+// takePassword reads the variable named name and removes it from this
+// process's environment, so that no child process of the run inherits it: the
+// account lookup, Chrome, lsof and ps, gcloud with `gcloud-login open`, and the
+// system opener all start later and take this process's environment as it is
+// then. The variable is removed whatever it holds. It returns the password, or
+// a non-zero exit code after one fixed line when the variable cannot be used.
+// An empty name means that --password-env was not given; nothing is read then.
+func takePassword(name string, p *diag.Printer) (string, int) {
+	if name == "" {
+		return "", 0
+	}
+	password := os.Getenv(name)
+	if err := os.Unsetenv(name); err != nil {
+		// A failed system call, not a command line to correct: exit code 1,
+		// as for the other failures of the system the run depends on.
+		p.Say("cannot remove the variable named by --password-env from the environment%s; nothing was started", diag.Describe(err))
+		return "", exitFail
+	}
+	switch {
+	case password == "":
+		p.Say("the variable named by --password-env is unset or empty; nothing was started")
+		return "", exitUsage
+	case !utf8.ValidString(password):
+		// The DevTools message that carries the text must be valid UTF-8.
+		p.Say("the variable named by --password-env does not hold valid UTF-8; nothing was started")
+		return "", exitUsage
+	}
+	return password, 0
 }
 
 // errLockNotFile reports a profile lock path that holds a symbolic link or
@@ -560,6 +711,23 @@ func (r *run) noteLateLoss() {
 	}
 }
 
+// browserEnv names the variable through which gcloud finds its browser.
+const browserEnv = "BROWSER"
+
+// runEnv names the environment variables that the run reads or sets for its
+// own work or for its children. --password-env must not name one of them: the
+// run removes the named variable from its environment, so the run itself or a
+// child would go without it, and for the two it sets for gcloud, gcloud would
+// get the run's value. The test of this list fails when the code gains an
+// environment access it does not account for.
+//   - PATH: exec.LookPath finds gcloud in runCmd.
+//   - HOME: os.UserHomeDir gives the default profile directory in parseRun.
+//   - TMPDIR: os.TempDir gives the directory of the hand-off socket in
+//     handoff.Listen.
+//   - BROWSER and handoff.EnvSocket: prepare sets them for gcloud, and the
+//     open side that gcloud starts reads the socket path from the latter.
+var runEnv = []string{"PATH", "HOME", "TMPDIR", browserEnv, handoff.EnvSocket}
+
 // prepare finds or starts Chrome and opens the hand-off socket. It returns the
 // environment for gcloud and the channel of guarded URLs. When anything fails
 // it prints why, leaves no Chrome of its own running and returns the plain
@@ -604,6 +772,17 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		r.p.Say("started the dedicated Chrome on port %d", r.cfg.port)
 	} else {
 		r.p.Say("using the dedicated Chrome that runs on port %d", r.cfg.port)
+		if r.password != "" {
+			// The password goes only into a Chrome this run started, which
+			// the run knows by its process id. A Chrome that was already
+			// listening is known only by what it reports about itself, and a
+			// process that took the port first would receive the password.
+			// The process id check sees only the listeners that lsof, run as
+			// the owner, can list: a listener of another local account on the
+			// loopback address is not visible to it.
+			r.password = ""
+			r.p.Say("password: not typed: Chrome was already running; the password is typed only into a Chrome this run started")
+		}
 	}
 
 	srv, err := handoff.Listen()
@@ -627,7 +806,7 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		})
 	}()
 	closeSrv = func() { _ = srv.Close() }
-	env = append(withoutKeys(plain, "BROWSER"), "BROWSER="+browserValue, handoff.EnvSocket+"="+srv.Path())
+	env = append(withoutKeys(plain, browserEnv), browserEnv+"="+browserValue, handoff.EnvSocket+"="+srv.Path())
 	return env, urls, closeSrv, true
 }
 
@@ -659,6 +838,11 @@ func (r *run) releaseBrowser() {
 // whether or not the driver gets to it, and its loss is sent on r.lost. The
 // watch and the driver run in r.work.
 func (r *run) openTab(ctx context.Context, u *authurl.URL) {
+	// Only the driver gets the password: the run lets go of its own reference
+	// here, whatever happens to the tab, and Watch runs on a Config without
+	// it.
+	password := r.password
+	r.password = ""
 	if ctx.Err() != nil {
 		return
 	}
@@ -708,7 +892,9 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 		return
 	}
 	r.tab = tab
-	d, err := flow.NewDriver(cfg, tab)
+	dcfg := cfg
+	dcfg.Password = password
+	d, err := flow.NewDriver(dcfg, tab)
 	if err != nil {
 		r.p.Say("%s; finish in the Chrome tab", err.Error())
 		return
@@ -785,8 +971,8 @@ func (r *run) summary(chromeNote string) {
 		}
 		return "no"
 	}
-	r.p.Say("account click: %s; allow click: %s; waited for you: %s; handed to you: %s; chrome: %s",
-		yes(r.result.AccountClicked), yes(r.result.AllowClicked), yes(r.result.WaitedForHuman), yes(r.result.HandedOver), chromeNote)
+	r.p.Say("account click: %s; password typed: %s; allow click: %s; waited for you: %s; handed to you: %s; chrome: %s",
+		yes(r.result.AccountClicked), yes(r.result.PasswordTyped), yes(r.result.AllowClicked), yes(r.result.WaitedForHuman), yes(r.result.HandedOver), chromeNote)
 }
 
 // stopChild ends the gcloud child of a run that was cut short and returns

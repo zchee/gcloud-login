@@ -58,6 +58,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == chromeStandIn {
+		os.Exit(fakeChrome(os.Args[2:]))
+	}
 	if os.Getenv(fakeEnv) != "" {
 		os.Exit(fakeGcloud(os.Args[1:]))
 	}
@@ -65,7 +68,14 @@ func TestMain(m *testing.M) {
 }
 
 func fakeGcloud(args []string) int {
+	if len(args) > 0 && args[0] == "open" {
+		// Run by the stand-in gcloud as its BROWSER: this is the program's
+		// own open side, which hands the URL over to the run.
+		recordChild("open", args)
+		return realMain(args, os.Stderr)
+	}
 	if len(args) == 3 && args[0] == "config" && args[1] == "get-value" && args[2] == "account" {
+		recordChild("account", args)
 		if os.Getenv(fakeMode) == "slow-account" {
 			// Stands for a gcloud that hangs while it reads its config.
 			time.Sleep(time.Minute)
@@ -73,6 +83,7 @@ func fakeGcloud(args []string) int {
 		fmt.Println(os.Getenv(fakeAccount))
 		return 0
 	}
+	recordChild("gcloud", args)
 	browser, hasBrowser := os.LookupEnv("BROWSER")
 	sock, hasSock := os.LookupEnv(handoff.EnvSocket)
 	var report string
@@ -148,6 +159,21 @@ func fakeGcloud(args []string) int {
 		cancel()
 		time.Sleep(time.Second)
 		report = fmt.Sprintf("sent=%t\n", err == nil)
+	case "browser-open":
+		// Stands for gcloud's Python, which runs the BROWSER command with the
+		// URL, and then waits on its loopback listener until the test lets it
+		// exit, as after it received the authorization code.
+		report = fmt.Sprintf("opened=%t\n", runBrowser(browser, os.Getenv(fakeURL)) == nil)
+		if err := os.WriteFile(os.Getenv(fakeReport), []byte(report), 0o600); err != nil {
+			return 99
+		}
+		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(os.Getenv(fakeGo)); err == nil {
+				break
+			}
+		}
+		code, _ := strconv.Atoi(os.Getenv(fakeExit))
+		return code
 	case "sigint-ignore":
 		// Stands for a gcloud that does not end on SIGINT.
 		signal.Ignore(syscall.SIGINT)
@@ -189,12 +215,15 @@ func notChrome(t *testing.T) int {
 	return n
 }
 
+// checkOutput fails the test for an output line that leaks a URL part, the
+// canary or the password. The offending line is printed through redactLine,
+// so that the failure does not put what leaked into the test log.
 func checkOutput(t *testing.T, out string) {
 	t.Helper()
 	for line := range strings.Lines(out) {
 		line = strings.TrimSuffix(line, "\n")
-		if strings.Contains(line, canary) || strings.ContainsAny(line, "?#") {
-			t.Errorf("output line leaks a URL part or the canary: %q", line)
+		if strings.Contains(line, canary) || strings.Contains(line, secretCanary) || strings.ContainsAny(line, "?#") {
+			t.Errorf("output line leaks a URL part, the canary or the password: %q", redactLine(line))
 		}
 	}
 }
@@ -221,7 +250,7 @@ func TestRunFallsBackToPlainGcloud(t *testing.T) {
 			wantReport: "args=auth login --update-adc\nbrowser=true:sentinel-browser\nsock=false\n",
 			wantLines: []string{
 				"Chrome not used: something listens on the port that does not answer like a Chrome debug endpoint; gcloud will use its configured browser",
-				"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
+				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
 			},
 		},
 		"error: a Chrome that cannot start falls back and keeps gcloud's code": {
@@ -233,7 +262,7 @@ func TestRunFallsBackToPlainGcloud(t *testing.T) {
 			wantReport: "args=auth login --update-adc\nbrowser=true:sentinel-browser\nsock=false\n",
 			wantLines: []string{
 				"Chrome not used: cannot start Chrome: fork/exec /nonexistent/chrome: no such file or directory; gcloud will use its configured browser",
-				"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
+				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
 			},
 		},
 		"success: the account comes from gcloud config when the flag is empty": {
@@ -245,7 +274,7 @@ func TestRunFallsBackToPlainGcloud(t *testing.T) {
 			wantCode:   3,
 			wantReport: "args=auth list\nbrowser=true:sentinel-browser\nsock=false\n",
 			wantLines: []string{
-				"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
+				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
 			},
 		},
 		"error: no usable account stops before gcloud runs": {
@@ -313,11 +342,12 @@ func TestUsageErrors(t *testing.T) {
 	tests := map[string]struct {
 		args []string
 	}{
-		"error: no subcommand":         {args: nil},
-		"error: unknown subcommand":    {args: []string{"login"}},
-		"error: unknown flag of run":   {args: []string{"run", "--bogus=" + canary}},
-		"error: bad duration":          {args: []string{"run", "--timeout", canary}},
-		"error: non-positive duration": {args: []string{"run", "--timeout", "0s"}},
+		"error: no subcommand":                 {args: nil},
+		"error: unknown subcommand":            {args: []string{"login"}},
+		"error: unknown flag of run":           {args: []string{"run", "--bogus=" + canary}},
+		"error: bad duration":                  {args: []string{"run", "--timeout", canary}},
+		"error: non-positive duration":         {args: []string{"run", "--timeout", "0s"}},
+		"error: --password-env without a name": {args: []string{"run", "--password-env"}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -691,7 +721,7 @@ func TestRunOneAtATime(t *testing.T) {
 		},
 		"success: a free profile is locked and gcloud runs": {
 			wantCode: 4,
-			wantLine: "account click: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
+			wantLine: "account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
 			wantRun:  true,
 		},
 	}
@@ -881,7 +911,7 @@ func TestRunWithRunningDedicatedChrome(t *testing.T) {
 			wantLines: []string{
 				fmt.Sprintf("using the dedicated Chrome that runs on port %d", port),
 				"refused the URL from gcloud: the host is not accounts.google.com; gcloud falls back to the default browser",
-				"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; no tab opened",
+				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; no tab opened",
 			},
 			report: "browser-is-self=true\nsend-refused=true\n",
 		},
@@ -891,7 +921,7 @@ func TestRunWithRunningDedicatedChrome(t *testing.T) {
 			wantCode: 5,
 			wantLines: []string{
 				"Chrome not used: the Chrome on the port was not started with the configured profile directory and port; gcloud will use its configured browser",
-				"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
+				"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: not used",
 			},
 		},
 	}
@@ -1374,7 +1404,7 @@ func waitOutput(t *testing.T, out *syncBuffer, d time.Duration, text string) {
 	t.Helper()
 	for end := time.Now().Add(d); !strings.Contains(out.String(), text); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatalf("the output did not contain %q within %s; output:\n%s", text, d, out.String())
+			t.Fatalf("the output did not contain %q within %s; output:\n%s", text, d, redacted(out.String()))
 		}
 	}
 }
@@ -1420,12 +1450,12 @@ func TestRunAbortsWhenTheTabIsClosed(t *testing.T) {
 	}{
 		"error: the tab the driver drives is closed": {
 			wait:        "waiting for you in Chrome: sign-in challenge",
-			wantSummary: "account click: no; allow click: no; waited for you: yes; handed to you: no; chrome: already running; the login tab was closed",
+			wantSummary: "account click: no; password typed: no; allow click: no; waited for you: yes; handed to you: no; chrome: already running; the login tab was closed",
 		},
 		"error: the tab the program could not attach to is closed": {
 			attachFails: true,
 			wait:        "cannot attach to the tab (*errors.errorString); finish in the Chrome tab",
-			wantSummary: "account click: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; the login tab was closed",
+			wantSummary: "account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; the login tab was closed",
 		},
 	}
 	for name, tt := range tests {
@@ -1565,7 +1595,7 @@ func TestRunKeepsWaitingWhenTheDoneTabIsClosed(t *testing.T) {
 	if strings.Contains(output, "login aborted") {
 		t.Errorf("the run aborted the login after the tab reached gcloud's listener")
 	}
-	if !strings.Contains(output, diag.Prefix+"account click: no; allow click: no; waited for you: yes; handed to you: no; chrome: already running; ") {
+	if !strings.Contains(output, diag.Prefix+"account click: no; password typed: no; allow click: no; waited for you: yes; handed to you: no; chrome: already running; ") {
 		t.Errorf("output lacks the summary line")
 	}
 	if got, err := os.ReadFile(report); err != nil || string(got) != "sent=true\n" {
@@ -1659,7 +1689,7 @@ func TestRunOpensNothingAfterGcloudExited(t *testing.T) {
 	for _, want := range []string{
 		"received the login URL (accounts.google.com/o/oauth2/auth)",
 		tabUnknownLine,
-		"account click: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; a tab may be open",
+		"account click: no; password typed: no; allow click: no; waited for you: no; handed to you: no; chrome: already running; a tab may be open",
 	} {
 		if !strings.Contains(output, diag.Prefix+want+"\n") {
 			t.Errorf("output lacks the line %q", diag.Prefix+want)
