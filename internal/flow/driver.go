@@ -78,6 +78,17 @@ type Config struct {
 	// sign-in challenges are still waited for, since one answered outside the
 	// browser, such as a prompt on a phone, moves the page on by itself.
 	Headless bool
+	// Outline, when not nil, receives an outline of every document of the
+	// sign-in origin that the tab shows, once per document, after it has
+	// finished loading and before the driver acts on it: the state and the
+	// text that outlineJS makes, which names the page's path and its forms
+	// and controls in a fixed vocabulary and holds no text of the page and no
+	// value of a field. It is a diagnostic for a page whose form the driver
+	// does not know, and a best-effort one: a page that has not finished
+	// loading within SettleTimeout is acted on without an outline. Waiting
+	// for the load, by up to SettleTimeout, is the one change it makes to
+	// the driver's timing.
+	Outline func(state State, outline string)
 	// Password, when not empty, is the account password that the driver types
 	// once on the password page, under the conditions that Run states. The
 	// driver drops its own reference at that attempt, whatever its outcome.
@@ -183,6 +194,9 @@ func (d *Driver) Run(ctx context.Context) Result {
 		// waitSaid is true once the human was told to act on the current run
 		// of sign-in challenge ticks.
 		waitSaid bool
+		// outlined is the loader and escaped path of the document last given
+		// to cfg.Outline.
+		outlined string
 		// pressPending is true in a headless Chrome once the tab stayed on the
 		// page of an acknowledged click for NoChangeAfter, until the tab
 		// shows another page. The page may still move on by itself, and
@@ -247,6 +261,23 @@ func (d *Driver) Run(ctx context.Context) Result {
 		if key := u.Host + u.EscapedPath(); key != last || st != lastState {
 			d.cfg.Say("page: %s (%s)", st, hp)
 			last, since, stuckSaid, pressPending = key, now, false, false
+		}
+		if d.cfg.Outline != nil && u.Host == d.cfg.ExpectHost {
+			// The outline is taken before the driver acts on the page,
+			// which can leave it before the next tick.
+			for end := time.Now().Add(d.cfg.SettleTimeout); !d.loaded(ctx, u) && time.Now().Before(end); {
+				if sleep(ctx, d.cfg.PollInterval) != nil {
+					break
+				}
+			}
+			// loaded read the document's loader into d.world; a document
+			// already outlined is not read again.
+			if key := string(d.world.loader) + " " + u.EscapedPath(); key != outlined {
+				if text, loader, ok := d.outline(ctx, u); ok && string(loader)+" "+u.EscapedPath() == key {
+					d.cfg.Outline(st, text)
+					outlined = key
+				}
+			}
 		}
 		if clickedDoc != nil && !sameDoc(clickedDoc, u) {
 			clickedDoc = nil
@@ -459,6 +490,84 @@ func (d *Driver) final() *url.URL {
 		d.reached()
 	}
 	return u
+}
+
+// outlineJS describes the document in a fixed vocabulary, one line each: the
+// path of the page; for a form its method, the path of its action and the
+// flowName of its query; for an input, button, link, link-like or
+// button-like element, or one with data-email, data-identifier or an id
+// starting with "submit", its tag, its id, name, type and role, the names of
+// its data- attributes and whether it is rendered. A tag, path, flowName,
+// attribute value or attribute name is given only when it is made of letters, digits and
+// "/_-[]." and has no run of six or more digits; anything else stands as
+// "<other>". For an element that announces messages (aria-live or
+// role=alert) it adds a "message" line that says whether the element holds
+// any text, such as an error Google shows on the password page, without the
+// text itself. It reads no text of the page and no value of a field or of a
+// data- attribute. It returns the document's address and ready state with
+// the lines, so that the caller can check that the outline belongs to the
+// page it expects.
+const outlineJS = `(() => {
+  const word = (s, max) => { s = String(s || ""); return s.length <= max && /^[A-Za-z0-9\/_\-\[\].]*$/.test(s) && !/\d{6,}/.test(s) ? s : "<other>"; };
+  const path = a => { try { return word(new URL(a, location.href).pathname, 80); } catch (e) { return "<other>"; } };
+  const flow = a => { try { return word(new URL(a, location.href).searchParams.get("flowName") || "", 40); } catch (e) { return "<other>"; } };
+  const out = ["page " + path(location.href) + (flow(location.href) ? " flowName=" + flow(location.href) : "")];
+  for (const f of document.querySelectorAll("form")) {
+    const a = f.getAttribute("action") || location.href;
+    out.push("form method=" + word(f.method, 10) + " action=" + path(a) + (flow(a) ? " flowName=" + flow(a) : ""));
+  }
+  const sel = "input,button,a,[role=button],[role=link],[data-email],[data-identifier],[id^=submit]";
+  for (const e of document.querySelectorAll(sel)) {
+    const st = getComputedStyle(e);
+    const shown = e.getClientRects().length > 0 && st.visibility !== "hidden" && st.display !== "none";
+    const at = ["id", "name", "type", "role"].filter(k => e.hasAttribute(k)).map(k => k + "=" + word(e.getAttribute(k), 40)).join(" ");
+    const data = [...e.attributes].map(x => x.name).filter(n => n.startsWith("data-")).map(n => word(n, 40)).join(",");
+    out.push("  " + word(e.tagName.toLowerCase(), 20) + (at ? " " + at : "") + (data ? " data:" + data : "") + (shown ? " shown" : " hidden"));
+  }
+  for (const e of document.querySelectorAll("[aria-live],[role=alert]")) {
+    const st = getComputedStyle(e);
+    const shown = e.getClientRects().length > 0 && st.visibility !== "hidden" && st.display !== "none";
+    const live = e.hasAttribute("aria-live") ? " aria-live=" + word(e.getAttribute("aria-live"), 20) : "";
+    const role = e.hasAttribute("role") ? " role=" + word(e.getAttribute("role"), 20) : "";
+    out.push("  message " + word(e.tagName.toLowerCase(), 20) + live + role + (shown ? " shown" : " hidden") + " text=" + ((e.innerText || "").trim() ? "yes" : "no"));
+  }
+  return {url: location.href, state: document.readyState, lines: out.join("\n")};
+})()`
+
+// outlineResult is what outlineJS returns.
+type outlineResult struct {
+	URL   string `json:"url"`
+	State string `json:"state"`
+	Lines string `json:"lines"`
+}
+
+// outline returns the outline of the tab's document and the document's
+// loader, read in the driver's isolated world in one evaluation. ok is false
+// unless that document is u's page (scheme, host and escaped path) and has
+// finished loading, so that a navigation between the driver's checks cannot
+// put another page's outline under u's name.
+func (d *Driver) outline(ctx context.Context, u *url.URL) (text string, loader cdp.LoaderID, ok bool) {
+	octx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+	defer cancel()
+	res, err := chromedp.Run(octx, func(ctx context.Context, t *chromedp.Target) (outlineResult, error) {
+		id, err := d.ensureWorld(ctx, t)
+		if err != nil {
+			return outlineResult{}, err
+		}
+		loader = d.world.loader
+		return chromedp.Evaluate[outlineResult](outlineJS, func(p *runtime.EvaluateParams) {
+			p.ContextID = id
+		})(ctx, t)
+	})
+	if err != nil {
+		d.world = isolatedWorld{}
+		return "", "", false
+	}
+	got, err := url.Parse(res.URL)
+	if err != nil || res.State != "complete" || got.Scheme != d.cfg.ExpectScheme || !sameDoc(u, got) {
+		return "", "", false
+	}
+	return res.Lines, loader, true
 }
 
 // finish ends the line that hands the tab to the human: it says where to go

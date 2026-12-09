@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -595,6 +596,16 @@ func TestRunPasswordEnvChildren(t *testing.T) {
 // its key and input events, and a consent page whose "Allow" leads to gcloud's
 // listener on port. A test Chrome reaches it through resolver rules that send
 // accounts.google.com there and every other host except localhost nowhere.
+//
+// The lite site serves the pages in the form that Google serves to a headless
+// Chrome (flowName=GeneralOAuthLite), as they were read from Google's pages:
+// the chooser is a form whose account row is a button holding
+// div[data-email], posted and answered with a redirect to the password page;
+// the password page's form posts to its own path and has the buttons
+// #passwordNext and #forgotPassword, in that order, so that Enter submits
+// through "Next"; the consent page is the legacy one, a form posted to
+// /signin/oauth/legacy/approval whose "Allow" submit button carries the id
+// submit_approve_access itself.
 type passwordSite struct {
 	// rules are the Chrome switches that send the browser to the site.
 	rules    []string
@@ -602,9 +613,22 @@ type passwordSite struct {
 	submits  []bool   // per submit: whether the field held exactly the password
 	canaries int      // occurrences of the password in every request received
 	events   []string // key and input events the password page reported
+	// chosen counts the posts of the lite chooser's form that selected the
+	// account.
+	chosen int
 }
 
 func newPasswordSite(t *testing.T, port int) *passwordSite {
+	t.Helper()
+	return newPasswordSiteOf(t, port, false)
+}
+
+// liteFlow is the query that marks the pages of the lite site.
+const liteFlow = "flowName=GeneralOAuthLite&state=" + canary
+
+// newPasswordSiteOf returns the regular site, or the lite one when lite is
+// set.
+func newPasswordSiteOf(t *testing.T, port int, lite bool) *passwordSite {
 	t.Helper()
 	s := &passwordSite{}
 	allow := "http://localhost:" + strconv.Itoa(port) + "/?code=" + canary + "&state=" + canary
@@ -624,6 +648,10 @@ func newPasswordSite(t *testing.T, port int) *passwordSite {
 		s.canaries += seen
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if lite {
+			s.serveLite(w, r, body, allow)
+			return
+		}
 		switch r.URL.EscapedPath() {
 		case "/o/oauth2/auth":
 			http.Redirect(w, r, flow.ChooserPath+"?state="+canary, http.StatusFound)
@@ -668,6 +696,134 @@ addEventListener('input', e => rep('input ' + e.inputType), true);
 	}
 	s.rules = []string{"--host-resolver-rules=MAP accounts.google.com 127.0.0.1:" + fport + ",MAP * ~NOTFOUND,EXCLUDE localhost", "--ignore-certificate-errors"}
 	return s
+}
+
+// passwordReporter is the script of a password page that reports its key and
+// input events. Each report is a synchronous request inside the event's
+// handler, so it is recorded before the driver's call that caused it returns.
+const passwordReporter = `<script>
+const rep = s => { const x = new XMLHttpRequest(); x.open('POST', '/event', false); x.send(s); };
+for (const ev of ['keydown', 'keyup']) addEventListener(ev, e => rep(ev + ' ' + e.key), true);
+addEventListener('input', e => rep('input ' + e.inputType), true);
+</script>`
+
+// serveLite answers one request of the lite site.
+func (s *passwordSite) serveLite(w http.ResponseWriter, r *http.Request, body []byte, allow string) {
+	switch path := r.URL.EscapedPath(); {
+	case path == "/o/oauth2/auth":
+		http.Redirect(w, r, flow.ChooserPath+"?"+liteFlow, http.StatusFound)
+	case path == flow.ChooserPath && r.Method == http.MethodPost:
+		form, err := url.ParseQuery(string(body))
+		if err != nil || form.Get("chooser[select]") != "109000000000000000001" {
+			http.Error(w, "unexpected choice", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.chosen++
+		s.mu.Unlock()
+		http.Redirect(w, r, flow.PasswordPath+"?"+liteFlow, http.StatusFound)
+	case path == flow.ChooserPath:
+		_, _ = fmt.Fprint(w, `<!doctype html><title>Sign in - Google Accounts</title>`+
+			`<form method="POST" action="`+flow.ChooserPath+`?`+liteFlow+`" novalidate><ul style="list-style:none;padding:0">`+
+			`<li><div jsname="MBVUVe" data-button-type="multipleChoiceIdentifier"><button name="chooser[select]" value="109000000000000000001" style="display:block;width:368px;height:48px">`+
+			`<div><div data-email="someone@example.com" translate="no">someone@example.com</div></div></button></div></li>`+
+			`<li><div><button name="chooser[select]" value="add" style="display:block;width:368px;height:48px"><div>Use another account</div></button></div></li>`+
+			`</ul></form>`)
+	case path == flow.PasswordPath && r.Method == http.MethodPost:
+		form, err := url.ParseQuery(string(body))
+		s.mu.Lock()
+		s.submits = append(s.submits, err == nil && form.Get("Passwd") == secretCanary && form.Get("action") == "1")
+		s.mu.Unlock()
+		http.Redirect(w, r, flow.LegacyConsentPath+"?flowName=GeneralOAuthFlow&state="+canary, http.StatusSeeOther)
+	case path == flow.PasswordPath:
+		_, _ = fmt.Fprint(w, `<!doctype html><title>Sign in - Google Accounts</title>`+
+			`<div jsname="bQIQze" data-email="someone@example.com" data-profile-identifier="">someone@example.com</div>`+
+			`<form method="POST" action="`+flow.PasswordPath+`?`+liteFlow+`" novalidate>`+
+			`<input type="text" name="identifier" id="hiddenEmail" aria-hidden="true" value="someone@example.com" style="position:absolute;left:-9999px">`+
+			`<input type="password" name="Passwd" id="password" style="display:block;width:300px;height:40px">`+
+			`<p aria-live="assertive" style="display:block;height:20px"></p>`+
+			`<button name="action" value="1" id="passwordNext">Next</button>`+
+			`<button name="action" value="3" id="forgotPassword">Forgot password?</button>`+
+			`</form>`+passwordReporter)
+	case path == "/event":
+		ev := string(body)
+		if strings.Contains(ev, secretCanary) {
+			ev = "<event that carried the password>"
+		}
+		s.mu.Lock()
+		s.events = append(s.events, ev)
+		s.mu.Unlock()
+	case path == flow.LegacyConsentPath:
+		// As on Google's page, both buttons submit the same form, and a
+		// script of the page puts which one was pressed into a hidden field.
+		_, _ = fmt.Fprint(w, `<!doctype html><title>Sign in - Google Accounts</title>`+
+			`<form method="POST" action="/signin/oauth/legacy/approval?flowName=GeneralOAuthFlow">`+
+			`<input type="hidden" id="submitAccess" name="approval_event_key" value="">`+
+			`<button type="submit" id="submit_approve_access" style="width:120px;height:40px" onclick="submitAccess.value='approve'">Allow</button>`+
+			`<button type="submit" id="submit_deny_access" style="width:120px;height:40px" onclick="submitAccess.value='deny'">Cancel</button></form>`)
+	case path == "/signin/oauth/legacy/approval" && r.Method == http.MethodPost:
+		form, err := url.ParseQuery(string(body))
+		if err != nil || form.Get("approval_event_key") != "approve" {
+			http.Error(w, "not approved", http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r, allow, http.StatusFound)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// checkOutlines checks that dir holds exactly the outline files named in
+// want, in the one run directory that the run created, each with its wanted
+// line, readable by the owner only, and that none holds the account, the
+// password, the state, the account's id or any text of the page.
+func checkOutlines(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	runs, err := filepath.Glob(filepath.Join(dir, "run-*"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("run directories under the outline directory: %q, %v; want exactly one", runs, err)
+	}
+	if fi, err := os.Stat(runs[0]); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the run's outline directory: %v, %v; want mode 0700", fi, err)
+	}
+	dir = runs[0]
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading the outline directory: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if diff := gocmp.Diff(slices.Sorted(maps.Keys(want)), names); diff != "" {
+		t.Errorf("outline files (-want +got):\n%s", diff)
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("reading %s: %v", name, err)
+			continue
+		}
+		t.Logf("%s:\n%s", name, b)
+		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: mode %v, %v; want 0600", name, fi.Mode().Perm(), err)
+		}
+		for _, secret := range []string{"someone@example.com", secretCanary, canary, "109000000000000000001", "Allow", "Use another account", `text="`} {
+			if bytes.Contains(b, []byte(secret)) {
+				t.Errorf("%s holds a value it must not: %q", name, secret)
+			}
+		}
+		if line, ok := want[name]; ok && !bytes.Contains(b, []byte(line)) {
+			t.Errorf("%s lacks %q", name, line)
+		}
+	}
+}
+
+func (s *passwordSite) chosenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.chosen
 }
 
 func (s *passwordSite) received() (submits []bool, canaries int, events []string) {
@@ -776,6 +932,9 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 	}
 	tests := map[string]struct {
 		flag bool
+		// lite serves the pages in the form Google serves to a headless
+		// Chrome, and makes the run write page outlines, which are checked.
+		lite bool
 		// window makes the run treat the started Chrome as one with a window.
 		window bool
 		// wait is the line, besides the one that says the login reached
@@ -791,6 +950,23 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 		wantCanaries int
 		wantEvents   []string
 	}{
+		"success: with the flag the run logs in through the lite pages that a headless Chrome gets": {
+			flag: true,
+			lite: true,
+			wait: "waiting for you in Chrome: sign-in challenge",
+			wantLines: []string{
+				"account row: clicked",
+				"password field: clicked",
+				"password: typed and submitted",
+				"password: typed; the page moved on",
+				"allow button: clicked",
+				"account click: yes; password typed: yes; allow click: yes; waited for you: no; handed to you: no; chrome: started and closed",
+			},
+			wantRecords:  []childRecord{{Role: "account"}, {Role: "gcloud"}, {Role: "open"}},
+			wantSubmits:  []bool{true},
+			wantCanaries: 1,
+			wantEvents:   []string{"input insertText", "keydown Enter", "keyup Enter"},
+		},
 		"success: with the flag the run types the password into the headless Chrome it started": {
 			flag: true,
 			wait: "waiting for you in Chrome: sign-in challenge",
@@ -836,7 +1012,7 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 				mode = "with a window"
 			}
 			port := redirectPort(t)
-			site := newPasswordSite(t, port)
+			site := newPasswordSiteOf(t, port, tt.lite)
 			binary, profile := site.chromeForRun(t)
 			chromePort := chrometest.FreePort(t)
 			report := setFake(t, "browser-open", "0")
@@ -851,6 +1027,10 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			}
 			if tt.flag {
 				args = append(args, "--password-env", secretEnv)
+			}
+			outlineDir := filepath.Join(t.TempDir(), "outlines")
+			if tt.lite {
+				args = append(args, "--outline-dir", outlineDir)
 			}
 			out, finish := startRun(t, args)
 			// Either line ends the wait, so that a run that should have waited
@@ -886,6 +1066,16 @@ func TestRunPasswordStartedChrome(t *testing.T) {
 			}
 			if b, err := os.ReadFile(filepath.Join(records, "open-stderr.txt")); err != nil || bytes.Contains(b, []byte(secretCanary)) {
 				t.Errorf("the open side's output: read error %v, holds the password: %t", err, bytes.Contains(b, []byte(secretCanary)))
+			}
+			if got := site.chosenCount(); tt.lite && got != 1 {
+				t.Errorf("the lite chooser's form selected the account %d time(s), want 1", got)
+			}
+			if tt.lite {
+				checkOutlines(t, outlineDir, map[string]string{
+					"01-chooser.txt":    "  div data:data-email shown",
+					"02-human-wait.txt": "  message p aria-live=assertive shown text=no",
+					"03-consent.txt":    "button id=submit_approve_access type=submit shown",
+				})
 			}
 			submits, canaries, events := site.received()
 			if diff := gocmp.Diff(tt.wantSubmits, submits); diff != "" {

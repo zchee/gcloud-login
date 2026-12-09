@@ -66,6 +66,7 @@ flags of run:
   --login-hint               add login_hint=<account> to the authorization URL
   --headless                 start Chrome without a window (default: true; --headless=false shows the window)
   --keep-chrome              leave a Chrome this run started open (needs --headless=false)
+  --outline-dir DIR          write an outline of the structure of every sign-in page, without any page text or field value, into a new directory DIR/run-* (default: off)
   --password-env NAME        type the password held in the environment variable NAME on Google's password page (default: off)`
 
 // Exit codes of the program itself; otherwise it exits with gcloud's code.
@@ -171,6 +172,9 @@ type runConfig struct {
 	// headless starts Chrome without a window; it does not change a Chrome
 	// that already runs.
 	headless bool
+	// outlineDir is the directory that receives the page outlines; empty
+	// when --outline-dir is not given.
+	outlineDir string
 	gcloudArgs []string
 	// passwordEnv names the environment variable that holds the password; it
 	// is empty when --password-env is not given.
@@ -293,6 +297,7 @@ func parseRun(args []string) (runConfig, error) {
 	fs.BoolVar(&cfg.loginHint, "login-hint", false, "")
 	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
 	fs.BoolVar(&cfg.headless, "headless", true, "")
+	fs.StringVar(&cfg.outlineDir, "outline-dir", "", "")
 	// Every occurrence is counted, so that a repeated flag and one given with
 	// an empty name are refused, whatever the values are, and so that the
 	// count can be compared with the arguments that name the flag.
@@ -349,6 +354,15 @@ type run struct {
 	// headless is true when the Chrome in use runs without a window, as its
 	// command line says; it is unset until prepare found that Chrome.
 	headless bool
+	// outlines counts the page outlines written, and outlineFailed is set
+	// once a write failed and was reported.
+	outlines      atomic.Int32
+	outlineFailed atomic.Bool
+	// outlineOnce creates outlineRun, this run's own directory of outlines,
+	// or sets outlineErr.
+	outlineOnce sync.Once
+	outlineRun  string
+	outlineErr  error
 	// reached is set once the tab was seen at gcloud's listener or success
 	// page.
 	reached atomic.Bool
@@ -929,6 +943,9 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 		Reached:      &r.reached,
 		Headless:     r.headless,
 	}
+	if r.cfg.outlineDir != "" {
+		cfg.Outline = r.writeOutline
+	}
 	r.work.Go(func() {
 		if flow.Watch(ctx, bctx, id, cfg) {
 			r.lost <- struct{}{}
@@ -963,6 +980,46 @@ func (r *run) openTab(ctx context.Context, u *authurl.URL) {
 		return
 	}
 	r.work.Go(func() { r.driven <- d.Run(ctx) })
+}
+
+// writeOutline writes one page outline into this run's own directory under
+// the outline directory, as NN-<state>.txt. The run's directory is created
+// fresh with mode 0700, and each file is created new with mode 0600 and never
+// through a symbolic link, so that an existing directory's mode or an
+// existing file cannot widen who reads it. A failed write is reported once
+// and does not stop the run.
+func (r *run) writeOutline(state flow.State, outline string) {
+	n := r.outlines.Add(1)
+	name := fmt.Sprintf("%02d-%s.txt", n, state)
+	err := r.outlineRunDir()
+	if err == nil {
+		var f *os.File
+		f, err = os.OpenFile(filepath.Join(r.outlineRun, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		if err == nil {
+			_, err = f.WriteString("state: " + string(state) + "\n" + outline + "\n")
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+		}
+	}
+	if err != nil {
+		if !r.outlineFailed.Swap(true) {
+			r.p.Say("cannot write the page outline%s", diag.Describe(err))
+		}
+		return
+	}
+	r.p.Say("outline: wrote %s", filepath.Join(filepath.Base(r.outlineRun), name))
+}
+
+// outlineRunDir creates this run's outline directory once, inside the
+// outline directory.
+func (r *run) outlineRunDir() error {
+	r.outlineOnce.Do(func() {
+		if r.outlineErr = os.MkdirAll(r.cfg.outlineDir, 0o700); r.outlineErr == nil {
+			r.outlineRun, r.outlineErr = os.MkdirTemp(r.cfg.outlineDir, "run-")
+		}
+	})
+	return r.outlineErr
 }
 
 // openDefault opens rawURL with the operating system's URL opener, which uses
