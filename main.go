@@ -3,7 +3,8 @@
 // Chrome, over the Chrome DevTools Protocol. A Chrome that the program starts
 // runs headless unless --headless=false is given. 2-Step Verification pages are
 // left to the user, and so is the password page unless --password-env names an
-// environment variable that holds the password.
+// environment variable that holds the password; with --otp-command as well,
+// the program also types the code of the authenticator app.
 //
 // Usage:
 //
@@ -214,11 +215,9 @@ var (
 // checkPasswordEnv checks --password-env: name is its last value, given the
 // number of times the flag package took it as the flag, and args all the
 // arguments of run. Every argument that names the flag, as namesFlag decides,
-// must be one that the flag package took as the flag: one rule for the flag
-// among gcloud's arguments or after --, taken as the value of another flag,
-// written with a mistyped dash, case or separator, or any argument that
-// merely contains the name. The name of the variable must not name the flag
-// either. It returns nil when no argument names the flag.
+// must be one that the flag package took as the flag, and the name of the
+// variable must not name the flag either; errPasswordEnvPlace lists the cases
+// this one rule covers. It returns nil when no argument names the flag.
 func checkPasswordEnv(name string, given int, args []string) error {
 	named := 0
 	for _, arg := range args {
@@ -288,6 +287,7 @@ func parseRun(args []string) (runConfig, error) {
 	var cfg runConfig
 	home, err := os.UserHomeDir()
 	if err != nil {
+		// A relative --user-data-dir is then refused below.
 		home = ""
 	}
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -334,9 +334,11 @@ func parseRun(args []string) (runConfig, error) {
 	if home == "" && !filepath.IsAbs(cfg.userDataDir) {
 		return cfg, errors.New("cannot find the home directory; pass --user-data-dir")
 	}
-	if cfg.userDataDir, err = filepath.Abs(cfg.userDataDir); err != nil {
+	abs, err := filepath.Abs(cfg.userDataDir)
+	if err != nil {
 		return cfg, fmt.Errorf("--user-data-dir: %w", err)
 	}
+	cfg.userDataDir = abs
 	return cfg, nil
 }
 
@@ -730,7 +732,8 @@ wait:
 		r.p.Say("lost the watch on gcloud's exit, so gcloud was killed%s", diag.Describe(err))
 	}
 
-	code := exitFail
+	// gcloudCode is set only when the run ended with gcloud's exit.
+	code, gcloudCode := exitFail, -1
 	switch {
 	case lost, stuck:
 	case signalled():
@@ -742,9 +745,6 @@ wait:
 		if code = state.ExitCode(); code < 0 {
 			code = exitFail
 		}
-	}
-	gcloudCode := -1
-	if !lost && !stuck && !signalled() && ctx.Err() == nil {
 		gcloudCode = code
 	}
 	r.summary(r.chromeStep(gcloudCode))
@@ -1028,26 +1028,32 @@ func (r *run) readOTP(ctx context.Context) (string, error) {
 // existing file cannot widen who reads it. A failed write is reported once
 // and does not stop the run.
 func (r *run) writeOutline(state flow.State, outline string) {
-	n := r.outlines.Add(1)
-	name := fmt.Sprintf("%02d-%s.txt", n, state)
-	err := r.outlineRunDir()
-	if err == nil {
-		var f *os.File
-		f, err = os.OpenFile(filepath.Join(r.outlineRun, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-		if err == nil {
-			_, err = f.WriteString("state: " + string(state) + "\n" + outline + "\n")
-			if cerr := f.Close(); err == nil {
-				err = cerr
-			}
-		}
-	}
-	if err != nil {
+	name := fmt.Sprintf("%02d-%s.txt", r.outlines.Add(1), state)
+	if err := r.createOutline(name, "state: "+string(state)+"\n"+outline+"\n"); err != nil {
 		if !r.outlineFailed.Swap(true) {
 			r.p.Say("cannot write the page outline%s", diag.Describe(err))
 		}
 		return
 	}
 	r.p.Say("outline: wrote %s", filepath.Join(filepath.Base(r.outlineRun), name))
+}
+
+// createOutline creates the file name in this run's outline directory and
+// writes text into it. It never opens an existing file and never follows a
+// symbolic link, so that nothing but this run's own new file is written.
+func (r *run) createOutline(name, text string) error {
+	if err := r.outlineRunDir(); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(r.outlineRun, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // outlineRunDir creates this run's outline directory once, inside the
