@@ -47,17 +47,23 @@ const (
 	ChooserPath     = "/v3/signin/accountchooser"
 	ChallengePrefix = "/v3/signin/challenge/"
 	ConsentPath     = "/signin/oauth/v3/consent"
+	// LegacyConsentPath is the consent page that Google serves after its
+	// lite sign-in pages, to a headless Chrome: a form posted to
+	// /signin/oauth/legacy/approval, whose "Allow" button carries the id
+	// submit_approve_access itself.
+	LegacyConsentPath = "/signin/oauth/legacy/consent"
 	// PasswordPath is the challenge page that asks for the account password.
 	PasswordPath = "/v3/signin/challenge/pwd"
 	// SuccessHost and SuccessPath name the page gcloud's loopback handler
 	// redirects the browser to after it received the authorization code.
 	SuccessHost = "docs.cloud.google.com"
 	SuccessPath = "/sdk/auth_success"
-	// AllowSelector matches the "Allow" button and not "Cancel", whose
-	// wrapper has the id submit_deny_access; both buttons are otherwise
-	// alike, so the id of the wrapper is what tells them apart in any UI
-	// language.
-	AllowSelector = "#submit_approve_access button"
+	// AllowSelector matches the "Allow" button and not "Cancel" by Google's
+	// id submit_approve_access, in any UI language: on the regular consent
+	// page the id is on a wrapper of the button, and "Cancel" has the wrapper
+	// id submit_deny_access; a page without the wrapper can carry the id on
+	// the button itself.
+	AllowSelector = "#submit_approve_access button, button#submit_approve_access"
 	// PasswordSelector matches the password field of the password page.
 	PasswordSelector = `input[type="password"]`
 )
@@ -79,7 +85,7 @@ func Classify(expectHost, redirectHost string, u *url.URL) State {
 			return StateChooser
 		case strings.HasPrefix(path, ChallengePrefix):
 			return StateHumanWait
-		case path == ConsentPath:
+		case path == ConsentPath, path == LegacyConsentPath:
 			return StateConsent
 		}
 		return StateOther
@@ -125,13 +131,20 @@ func ValidAccount(account string) error {
 	return nil
 }
 
-// AccountSelector returns the selector of the account row on the chooser:
-// the link element whose data-identifier is the account.
+// AccountSelector returns the selector of the account row on the chooser. It
+// matches the row of either form of the page that Google serves: the link
+// element whose data-identifier is the account, on the regular page, and the
+// chooser[select] button of a form that is posted and holds an element whose
+// data-email is the account, on the lite page that Google serves to a browser
+// it gives a reduced sign-in, such as a headless Chrome; that button submits
+// the chooser's form. A button of another name, such as one that removes the
+// account from the list, does not match.
 func AccountSelector(account string) (string, error) {
 	if err := ValidAccount(account); err != nil {
 		return "", err
 	}
-	return `div[role="link"][data-identifier="` + cssString(account) + `"]`, nil
+	a := cssString(account)
+	return `div[role="link"][data-identifier="` + a + `"], form[method="post" i] button[name="chooser[select]"]:has([data-email="` + a + `"])`, nil
 }
 
 // cssString returns s escaped for use between double quotes in CSS, by the

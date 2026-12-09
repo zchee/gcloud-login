@@ -46,6 +46,14 @@ func TestClassify(t *testing.T) {
 			raw:  "https://accounts.google.com/signin/oauth/v3/consent?authuser=0#frag",
 			want: StateConsent,
 		},
+		"success: legacy consent of the lite sign-in is consent": {
+			raw:  "https://accounts.google.com/signin/oauth/legacy/consent?authuser=0&part=CANARY&flowName=GeneralOAuthFlow",
+			want: StateConsent,
+		},
+		"error: legacy approval endpoint after the Allow post is other": {
+			raw:  "https://accounts.google.com/signin/oauth/legacy/approval",
+			want: StateOther,
+		},
 		"success: redirect to the guarded listener is done": {
 			raw:  "http://localhost:8085/?state=CANARY&code=CANARY",
 			want: StateDone,
@@ -200,15 +208,15 @@ func TestAccountSelector(t *testing.T) {
 	}{
 		"success: plain address": {
 			account: "someone@example.com",
-			want:    `div[role="link"][data-identifier="someone@example.com"]`,
+			want:    `div[role="link"][data-identifier="someone@example.com"], form[method="post" i] button[name="chooser[select]"]:has([data-email="someone@example.com"])`,
 		},
 		"success: plus and dots": {
 			account: "some.one+gcloud@corp.example.co.jp",
-			want:    `div[role="link"][data-identifier="some.one+gcloud@corp.example.co.jp"]`,
+			want:    `div[role="link"][data-identifier="some.one+gcloud@corp.example.co.jp"], form[method="post" i] button[name="chooser[select]"]:has([data-email="some.one+gcloud@corp.example.co.jp"])`,
 		},
 		"success: apostrophe needs no escape inside double quotes": {
 			account: "o'brien@example.com",
-			want:    `div[role="link"][data-identifier="o'brien@example.com"]`,
+			want:    `div[role="link"][data-identifier="o'brien@example.com"], form[method="post" i] button[name="chooser[select]"]:has([data-email="o'brien@example.com"])`,
 		},
 		"error: empty": {
 			account: "",
