@@ -5,13 +5,16 @@ of that login for you: it picks your account on Google's account chooser and
 presses "Allow" on the consent page. It does this in a dedicated Chrome profile
 that is already signed in to your Google account, through the Chrome DevTools
 Protocol. When you ask for it with `--password-env`, it also types your
-account password on Google's password page.
+account password on Google's password page. The Chrome it starts runs
+headless, without a window; pass `--headless=false` to see it (see
+"Headless Chrome").
 
 ## What it automates and what it does not
 
 Automated:
 
-- starting the dedicated Chrome (or using it when it already runs),
+- starting the dedicated Chrome, headless unless you pass `--headless=false`
+  (or using it when it already runs, in the mode it was started in),
 - opening the login URL that gcloud produces in a new tab of that Chrome,
 - clicking the row of your account on the account chooser,
 - only with `--password-env NAME`: typing the password held in the
@@ -33,7 +36,11 @@ Not automated, by design:
   under `accounts.google.com/v3/signin/challenge/`): the tool brings the tab
   to the front, prints `waiting for you in Chrome: sign-in challenge` and
   waits. After you finish there, it continues with the consent page. The
-  phone approval stays manual with `--password-env` too,
+  phone approval stays manual with `--password-env` too. In a headless
+  Chrome there is no window to finish a page in: the tool still waits on a
+  challenge that you answer elsewhere, such as the prompt on your phone, but
+  it aborts the login on the password page when it did not submit the
+  password there (see "Headless Chrome"),
 - any page it does not recognise: it stops acting and hands the tab to you.
   Once it has handed the tab to you (a page it does not know for 30
   seconds, a click it refused or could not finish, including a press whose
@@ -41,7 +48,9 @@ Not automated, by design:
   typed password that it did not submit or that the page did not move on
   from for 15 seconds), it clicks and types nothing more in that run, not
   even "Allow" on a consent page that follows. A sign-in challenge is not
-  such a hand-over: after you finish the challenge, it still clicks "Allow",
+  such a hand-over: after you finish the challenge, it still clicks "Allow".
+  In a headless Chrome, no change after a click is not a hand-over either
+  (see "Headless Chrome"),
 - `gcloud auth application-default login` and any other gcloud command that
   you do not pass yourself.
 
@@ -63,7 +72,8 @@ Start Chrome with the dedicated directory, without a debug port:
 ```
 
 Sign in to your Google account in that window, then quit that Chrome
-(Command-Q). If you use a profile other than the default one inside the
+(Command-Q). This start has a window on purpose: the sign-in needs you, and
+`gcloud-login run` starts Chrome headless. If you use a profile other than the default one inside the
 directory, note its directory name (for example `Profile 1`) and pass it as
 `--profile-directory`.
 
@@ -110,8 +120,90 @@ Flags of `run`:
 | `--gcloud` | `gcloud` from `PATH` | gcloud executable |
 | `--timeout` | `15m` | time limit for the whole run, including the time you spend on password and 2-Step Verification pages; there is no separate time limit. When it expires, the cleanup still runs: gcloud gets 5 seconds after SIGTERM; at the same time the tool stops working on the tab (a last read of the tab, up to 2 seconds, then leaving the tab, up to 5 seconds when Chrome does not answer) or lets a system-browser launch already under way finish (up to 10 seconds); then a Chrome this run started gets a grace deadline of 10 seconds to close, its helper processes included, before it is killed. These waits add up to about 20 seconds after the limit; dropping the DevTools connection, waiting for a killed Chrome to exit and up to 2 seconds for its killed helper processes come on top of them |
 | `--login-hint` | off | add `login_hint=<account>` to the login URL |
-| `--keep-chrome` | off | leave a Chrome that this run started open |
+| `--headless` | on | start Chrome without a window; `--headless=false` starts it with one. A Chrome that already runs on the port keeps the mode it was started in |
+| `--keep-chrome` | off | leave a Chrome that this run started open; needs `--headless=false`, and is refused with exit code 2 otherwise, because a headless Chrome left running would keep the debug port of the signed-in profile open with no window that shows it or quits it |
+| `--outline-dir` | not passed | write an outline of every page of `accounts.google.com` that the tab shows, once per page, after it finished loading and before the tool acts on it (the tool waits up to 5 seconds for the load). The files go to a new directory `DIR/run-XXXX` that the run creates with mode 0700, as `01-chooser.txt`, `02-human-wait.txt` and so on, each created new with mode 0600 and never through a symbolic link; `DIR` itself is created with mode 0700 if it is missing, and an existing one keeps its mode. Each line names the page's path, a form (method, action path, `flowName`) or a control (tag; `id`, `name`, `type` and `role`; the names of its `data-` attributes; whether it is shown), and for each element that announces messages (`aria-live` or `role=alert`), such as the place of Google's error under the password field, a `message` line that says only whether it holds text (`text=yes` or `text=no`). A path or value is written only when it consists of letters, digits and `/_-[].` and holds no run of six or more digits, and stands as `<other>` otherwise. The outline holds no text of the page and no value of a field or of a `data-` attribute, so neither the password nor the account's address gets there, unless a page itself writes it into an `id`, a `name`, a tag or its address, which the outline does record when it looks like an identifier. Capture is best effort: a page that has not finished loading within 5 seconds is acted on without an outline. The tool prints `outline: wrote run-XXXX/<file>` for each. A diagnostic for a page whose form the tool does not know |
 | `--password-env` | not passed; no default name | name of the environment variable that holds your account password; the tool types it once on the password page (see "Typing the password"). It takes the variable's name, never the password itself, and must be a flag of `run` on its own, before gcloud's arguments and before `--`. An argument names the flag when, with every full-width character (U+FF01 to U+FF5E) read as its ASCII counterpart, lower-cased and with every character other than the letters a-z and the digits dropped, it contains `passwordenv`: the comparison ignores case and punctuation, so `--Password-Env`, `--password_env` and the two words joined by any other hyphen, such as U+2010, name it too. Each of these stops the run with exit code 2 before anything is started: any argument of `run` that names the flag and is not taken as this flag, with or without `--password-env` on the command line, that is the flag among gcloud's arguments or after `--`, the flag taken as the value of another flag (`--profile-directory --password-env NAME`, which an empty shell variable written without quotes produces), the flag written with a wrong dash, case or separator, a gcloud argument that merely contains the name, such as `--format=--password-env`, and a value of one of `run`'s own flags that contains it, such as a profile directory or an account; a variable whose own name contains the name in any such spelling, such as `PASSWORD_ENV`, which therefore cannot be used with the flag; the flag given more than once; a name other than letters, digits and `_` (not starting with a digit); a name that the run itself uses (`PATH`, `HOME`, `TMPDIR`, `BROWSER`, `GCLOUD_LOGIN_SOCK`); an unset or empty variable; and a value that is not valid UTF-8. When the system refuses to remove the variable from the tool's environment, the run stops with exit code 1, also before anything is started; this is not expected on macOS, where removing a variable does not fail |
+
+### Headless Chrome
+
+By default the Chrome that `run` starts gets `--headless`: it has no window,
+and nothing appears on screen during a login that the tool can finish by
+itself (account chooser, password with `--password-env`, consent page). The
+first line of the run says which mode the Chrome in use has:
+`started the dedicated Chrome on port 9333 (headless)` or
+`... (with a window)`. For a Chrome that was already running on the port the
+mode is read from its command line, not from the flag.
+
+Nobody can act in a headless Chrome, so whatever the tool hands to you there
+ends the login instead of waiting until the overall timeout:
+
+- a hand-over line that ends with `; finish in the browser` in a Chrome with
+  a window ends with `; Chrome runs headless, so this cannot be finished in
+  the browser: rerun with --headless=false` instead (the line for no change
+  after a click is the exception; see below). The lines that say an outcome
+  is unknown because the run was interrupted keep their text,
+- the password page, when the tool did not submit the password there and
+  did not hand the tab over on it already (a failed press on the field has
+  its own line), prints `password page; Chrome runs headless, so this cannot
+  be finished in the browser: rerun with --headless=false`,
+- after either, the tool prints `the login needs you in the browser, but
+  Chrome runs headless; login aborted: rerun with --headless=false`, stops
+  gcloud as for a closed tab (SIGTERM, killed after 5 seconds) and exits 1.
+  A hand-over that only the end of the run caused (gcloud's exit, Ctrl-C or
+  the overall timeout) does not count: the run then ends as that end
+  decides, for example with exit code 130 after Ctrl-C.
+
+A click that Chrome acknowledged but after which the page did not change for
+15 seconds is not a hand-over in a headless Chrome, since nobody else acts in
+the tab and the page can still move on by itself, as a slow redirect to
+gcloud does. The tool prints `no change after the click; Chrome runs
+headless, so the tool waits for the page to move on by itself: if it does
+not, press Ctrl-C and rerun with --headless=false` once and goes on. The wait
+ends when the page moves on, at the overall timeout, or with your Ctrl-C.
+
+A sign-in challenge other than the password page is still waited for, with
+`waiting for you: sign-in challenge; Chrome runs headless, so only a
+challenge answered outside the browser, such as a prompt on your phone, can
+finish; otherwise press Ctrl-C and rerun with --headless=false`: a prompt
+that you approve on your phone moves the page on without the browser. A
+challenge that needs typing, such as a code, cannot be finished; it ends
+with the overall timeout or your Ctrl-C.
+
+`--headless=false` changes only a Chrome that the run starts. When the
+first line says `using the dedicated Chrome that runs on port 9333
+(headless)`, a headless Chrome was already running on that profile and
+port, and a rerun with `--headless=false` uses it again: quit that Chrome
+first. The tool never leaves a headless Chrome running itself.
+
+In an already running headless Chrome the tool closes its login tab at the
+end of every run, since nobody can see it. A tab it cannot close, because
+the connection to Chrome is gone or Chrome did not answer the request that
+creates the tab, may stay open; the summary says so. The tool does not hide that the
+browser is headless: its user agent says `HeadlessChrome/<version>`, and
+Google's pages see that.
+
+Google answers a headless Chrome with the lite form of its sign-in pages
+(`flowName=GeneralOAuthLite` in the address, `WebLiteSignIn` on the bare
+account chooser): plain HTML forms that are posted, instead of the regular
+pages. After each post the browser is redirected to the next page's path, so
+the tool tells the pages apart by path as before. The chooser and the
+password page keep their paths; the consent page is a different one,
+`/signin/oauth/legacy/consent` (`flowName=GeneralOAuthFlow`), whose form is
+posted to `/signin/oauth/legacy/approval`. The markup differs, and the tool
+knows both forms:
+
+| Page | Regular form | Lite form |
+|---|---|---|
+| account chooser | `div[role="link"][data-identifier="<account>"]` | `form[method="post" i] button[name="chooser[select]"]:has([data-email="<account>"])`, the button of the chooser's form that selects the account |
+| password page | `input[type="password"]` | the same; Enter submits through the form's first button, `#passwordNext` ("Next") |
+| consent page | `#submit_approve_access button` on `/signin/oauth/v3/consent` | `button#submit_approve_access`, a submit button, on `/signin/oauth/legacy/consent` |
+
+All three lite pages were read from Google's own pages in a headless run.
+When a click is
+refused on a page in a headless run, run it again with `--outline-dir DIR`:
+the tool then writes an outline of every sign-in page it sees (see the
+flag), which shows what the page holds in place of the expected element.
 
 Arguments after `--` replace the gcloud arguments, which default to
 `auth login --update-adc`:
@@ -211,8 +303,8 @@ tell the possible outcomes apart (see "When something goes wrong").
    the process names itself in its arguments, must also be the configured
    `--chrome`, compared after symbolic links are resolved. Otherwise `run` starts the
    Chrome binary itself with `--user-data-dir`, the optional
-   `--profile-directory`, `--remote-debugging-port` and `--no-first-run`, and
-   no other flag. That Chrome counts as started by this run only if the
+   `--profile-directory`, `--remote-debugging-port`, `--no-first-run` and,
+   unless `--headless=false` is given, `--headless`, and no other flag. That Chrome counts as started by this run only if the
    process listening on the port is the process `run` spawned; this is checked
    with `lsof` before every request to the port and once more right before the
    DevTools connection. If it is another process at any of these checks (the
@@ -255,7 +347,8 @@ tell the possible outcomes apart (see "When something goes wrong").
    default browser.
 4. `run` opens the URL in a new tab of the dedicated Chrome and reads the tab's
    URL four times a second. It clicks the account row on
-   `/v3/signin/accountchooser` and "Allow" on `/signin/oauth/v3/consent`, each
+   `/v3/signin/accountchooser` and "Allow" on `/signin/oauth/v3/consent` (or,
+   after the lite sign-in pages, `/signin/oauth/legacy/consent`), each
    at most once per run, and, only with `--password-env`, types on
    `/v3/signin/challenge/pwd` as step 6 describes; nothing anywhere else.
 5. A click goes through a fixed sequence: the page must finish loading
@@ -312,8 +405,9 @@ tell the possible outcomes apart (see "When something goes wrong").
    seconds are still left. Only then does it send one Enter (key down and key
    up) to the tab. It looks for no "Next" button and sends no other key. If
    any condition before the insertion fails, it types nothing, says why and
-   waits for you on the page as without the flag; a refused click on the
-   field is not a hand-over. If a check after the insertion fails, it sends
+   waits for you on the page as without the flag (in a headless Chrome it
+   aborts the login instead); a refused click on the field is not a
+   hand-over. If a check after the insertion fails, it sends
    no Enter and hands the tab to you. The attempt is used up either way.
    After the Enter, if
    the tab leaves the password page within 15 seconds, the run goes on as
@@ -356,7 +450,9 @@ tell the possible outcomes apart (see "When something goes wrong").
    says `started; closing failed` followed by the Go type of the error.
    A Chrome that was already running stays; only the
    tab this run created is closed, and only when gcloud succeeded and the tab
-   reached gcloud's listener.
+   reached gcloud's listener. In a Chrome that runs headless the tool closes
+   the tab at the end of every run, since nobody can see it, as far as
+   Chrome still answers.
 
 ## When something goes wrong
 
@@ -374,13 +470,16 @@ tell the possible outcomes apart (see "When something goes wrong").
   was lost, or the run was interrupted, timed out or gcloud exited
   meanwhile), a tab may exist, so the tool opens no other browser and prints
   a line saying so; finish the login in Chrome or open the URL gcloud
-  printed.
+  printed (in a headless Chrome only the latter works, and the line says
+  so).
 - After the tab exists, the tool never opens a second browser for the same
   login. It stops acting, brings the tab to the front and prints what happened,
   for example `stopped at <host/path>; finish in the browser` after 30 seconds
   on a page it does not know, or `no change after the click; finish in the
   browser` when a click changed nothing for 15 seconds. You finish the login in
-  that tab; gcloud is still waiting.
+  that tab; gcloud is still waiting. In a headless Chrome the login is
+  aborted instead, except after no change following a click, where the tool
+  keeps waiting (see "Headless Chrome").
 - If you close the login tab, or Chrome quits, the login is aborted: the
   tool prints `the login tab was closed; login aborted`, sends gcloud SIGTERM
   (and kills it after 5 seconds), closes Chrome if this run started it, and
@@ -412,8 +511,21 @@ tell the possible outcomes apart (see "When something goes wrong").
   signal arrives, while the tool stops working on the tab, so a Chrome that
   does not answer cannot delay them. Another Ctrl-C during this cleanup
   does not cut it short, and does not keep the tool from closing a Chrome it
-  started with `Browser.close`. It leaves the tab open, and closes Chrome
-  only if this run started it.
+  started with `Browser.close`. It leaves the tab open (in a headless Chrome
+  it closes it), and closes Chrome only if this run started it.
+
+In a headless Chrome every line below that ends with `; finish in the
+browser` ends with `; Chrome runs headless, so this cannot be finished in
+the browser: rerun with --headless=false` instead, and the login is aborted;
+the one exception is no change after a click, which the tool keeps waiting
+on:
+
+| Line | What it means | What you do |
+|---|---|---|
+| `password page; Chrome runs headless, so this cannot be finished in the browser: rerun with --headless=false` | the tab reached the password page and the tool did not submit the password there: `--password-env` was not given, or the tool did not type (the `password: not typed` line before it says why) | run again with `--headless=false` and type the password yourself, or with `--password-env` |
+| `the login needs you in the browser, but Chrome runs headless; login aborted: rerun with --headless=false` | the tool handed the tab over, or could not attach to it, in a headless Chrome; gcloud was stopped and the tool exits 1 | run again with `--headless=false` and finish the login in the window |
+| `waiting for you: sign-in challenge; Chrome runs headless, ...` | a 2-Step Verification page in a headless Chrome | approve the prompt on your phone; for a challenge that needs typing, press Ctrl-C and run again with `--headless=false` |
+| `--keep-chrome needs --headless=false: ...` | `--keep-chrome` without `--headless=false`; exit 2, nothing was started | add `--headless=false`, or drop `--keep-chrome` |
 
 A click the tool refuses on the chooser or the consent page prints why and
 hands the tab to you:
@@ -476,10 +588,14 @@ press outcome unknown, interrupted during dispatch`, or hold nothing about
 it when the run ended before the click, and the summary says `password
 typed: no`.
 
+In a headless Chrome nobody can type the password, so on every row below
+whose advice is to type it yourself the login is aborted instead; run again
+with `--headless=false` to type it.
+
 | Line | What it means | What you do |
 |---|---|---|
 | `password: not typed: the tab was handed to you earlier in this run` | an earlier step handed the tab to you, so nothing is automated any more | type the password yourself |
-| `password: not typed: this run's click on the account row did not directly precede the page` | the password page did not come right after this run's account click: Google skipped the chooser (which `--login-hint` can cause), or another page came in between | type the password yourself; "Allow" is still clicked |
+| `password: not typed: this run's click on the account row did not directly precede the page` | the password page did not come right after this run's account click: Google skipped the chooser (which `--login-hint` can cause), or another page came in between | type the password yourself; "Allow" is still clicked. In a headless Chrome nobody can type it, so the login is aborted |
 | `password: not typed: N element(s) matched, M visible; need exactly one visible` | the page does not have exactly one visible `input[type="password"]`; Google's page may have changed | type the password yourself |
 | `password: not typed: the field is disabled` | the one visible password field is disabled, by its own attribute or by a disabled `fieldset` | type the password yourself |
 | `password: not typed: the field is read-only` | the one visible password field is read-only | type the password yourself |
@@ -508,7 +624,10 @@ typed: no`.
   not only yours. On a signed-in profile that lets any of them act as you in
   that browser. So the dedicated Chrome runs only for the login and is
   closed afterwards (unless you pass `--keep-chrome` or it was already
-  running).
+  running). `--keep-chrome` needs `--headless=false`, so that a Chrome left
+  running always has a window that shows it is there; a started Chrome that
+  runs headless anyway (an executable given as `--chrome` can add switches)
+  is closed, and the run says that it ignored `--keep-chrome`.
 - The tool never uses port 9222, which the everyday Chrome uses for its
   approval-mode debugging, and it never connects to a websocket address other
   than `127.0.0.1` on the configured port.
@@ -606,12 +725,15 @@ typed: no`.
 
 ## Known limits
 
-- The paths and selectors (`div[role="link"][data-identifier="<account>"]` on
-  the chooser, `#submit_approve_access button` on the consent page,
+- The paths and selectors (`div[role="link"][data-identifier="<account>"]` or
+  `form[method="post" i] button[name="chooser[select]"]:has([data-email="<account>"])`
+  on the chooser,
+  `#submit_approve_access button` or `button#submit_approve_access` on the
+  consent page,
   `input[type="password"]` on `/v3/signin/challenge/pwd`) are
   Google's and can change. When they do, the tool refuses the click and hands
   the tab to you, or for the password field types nothing and waits for you;
-  it does not guess.
+  it does not guess. In a headless Chrome both end the login instead.
 - A page that changes the element after it finished loading, on hover or on
   a timer, still makes the tool refuse the click, by design: the wait for the
   load does not cover such a change, and the tool does not retry a click.
@@ -628,6 +750,13 @@ typed: no`.
   over the DevTools Protocol and submitted with an Enter key event, is
   something the first real run shows. It was tested against local stand-in
   pages only.
+- The lite pages that Google serves a headless Chrome (see "Headless
+  Chrome") were read from Google's own pages, the consent page included, but
+  a headless click on its "Allow" has not been run against Google yet: the
+  outline of a real run shows `button#submit_approve_access`, and the tests
+  click it on a local copy only. Google may also ask a headless Chrome for
+  more challenges. When a click is refused, a run with `--outline-dir` shows
+  the page; to finish the login, run with `--headless=false`.
 - When Chrome has to be closed with SIGTERM because `Browser.close` could not
   be sent or Chrome refused it (the summary then says `started; sent SIGTERM
   because Browser.close failed: ...`), it leaves `SingletonLock`,
