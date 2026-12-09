@@ -4,6 +4,9 @@
 // other page, above all a 2-Step Verification page, to the human. The password
 // page is left to the human too, unless the driver was given the password;
 // then it types it there once, under the conditions that Driver.Run states.
+// A driver that typed the password and was given a source of one-time codes
+// also moves from the phone prompt to the authenticator app and types a code
+// on its page once, under the same conditions.
 package flow
 
 import (
@@ -25,8 +28,10 @@ const (
 	// the account.
 	StateChooser State = "chooser"
 	// StateHumanWait is a sign-in challenge such as a password or 2-Step
-	// Verification page; the driver waits for the human. The one exception is
-	// the password page, where a driver given the password types it once.
+	// Verification page; the driver waits for the human. The exceptions are
+	// the password page, where a driver given the password types it once,
+	// and, after that, the pages on the way to an authenticator code and the
+	// code page itself, where a driver given a source of codes acts once.
 	StateHumanWait State = "human-wait"
 	// StateConsent is the OAuth consent page; the driver clicks "Allow".
 	StateConsent State = "consent"

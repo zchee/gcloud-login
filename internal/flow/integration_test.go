@@ -460,7 +460,7 @@ func TestDriverAgainstChrome(t *testing.T) {
 		"error: headless, an Allow click after which the page never moves on ends the driver at the pending limit": {
 			afterChooser: ConsentPath,
 			headless:     true,
-			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+			run: func(t *testing.T, _ *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
 				// The redirect target holds the request and is never
 				// released, so the tab stays on the consent page.
 				waitLine(t, out, 10*time.Second, "no change after the click; Chrome runs headless")

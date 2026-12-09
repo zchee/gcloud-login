@@ -88,11 +88,6 @@ func AttachTab(ctx, bctx context.Context, id target.ID) (*Tab, error) {
 	return &Tab{bctx: bctx, id: id, ctx: tctx, cancel: tcancel}, nil
 }
 
-// ID returns the target id of the tab.
-func (t *Tab) ID() target.ID {
-	return t.id
-}
-
 // Detach ends the session with the tab and leaves the tab open.
 func (t *Tab) Detach() {
 	t.cancel()

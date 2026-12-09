@@ -384,8 +384,8 @@ func TestEnoughTime(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := enoughTime(now, tt.deadline, pressMargin); got != tt.want {
-				t.Errorf("enoughTime(now, now%+v, %s) = %t, want %t", tt.deadline.Sub(now), pressMargin, got, tt.want)
+			if got := enoughTime(now, tt.deadline); got != tt.want {
+				t.Errorf("enoughTime(now, now%+v) with a margin of %s = %t, want %t", tt.deadline.Sub(now), pressMargin, got, tt.want)
 			}
 		})
 	}
