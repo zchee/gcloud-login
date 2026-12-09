@@ -5,7 +5,9 @@ of that login for you: it picks your account on Google's account chooser and
 presses "Allow" on the consent page. It does this in a dedicated Chrome profile
 that is already signed in to your Google account, through the Chrome DevTools
 Protocol. When you ask for it with `--password-env`, it also types your
-account password on Google's password page. The Chrome it starts runs
+account password on Google's password page, and with `--otp-command` as well,
+the code of your authenticator app on the 2-Step Verification page that asks
+for it, so that a login can run with nobody at the Mac. The Chrome it starts runs
 headless, without a window; pass `--headless=false` to see it (see
 "Headless Chrome").
 
@@ -23,30 +25,38 @@ Automated:
   with Enter, once per run, only right after its own click on your account
   row and only in a Chrome that this run started, as far as `lsof` run as
   you can tell (see "Typing the password"),
+- only with `--otp-command` as well, and only after it typed the password in
+  this run: on the phone prompt, clicking "Try another way" and then the
+  authenticator app on the list of challenges, and on the authenticator code
+  page typing the code that the command prints and submitting it with Enter,
+  once per run (see `--otp-command` under "Usage"),
 - clicking "Allow" on the consent page,
 - closing the Chrome it started when gcloud is done.
 
 Not automated, by design:
 
-- typing anything else: no code and no key press other than the one Enter
-  that submits the password. Without `--password-env` the tool types nothing
-  and sends no key at all,
+- typing anything else: no key press other than the one Enter that submits
+  the password and, with `--otp-command`, the one that submits the code.
+  Without `--password-env` the tool types nothing and sends no key at all,
 - 2-Step Verification pages such as the phone approval, and the password page
   when `--password-env` is not given or the tool did not type there (any page
   under `accounts.google.com/v3/signin/challenge/`): the tool brings the tab
   to the front, prints `waiting for you in Chrome: sign-in challenge` and
   waits. After you finish there, it continues with the consent page. The
-  phone approval stays manual with `--password-env` too. In a headless
-  Chrome there is no window to finish a page in: the tool still waits on a
-  challenge that you answer elsewhere, such as the prompt on your phone, but
-  it aborts the login on the password page when it did not submit the
-  password there (see "Headless Chrome"),
+  phone approval stays manual with `--password-env` alone; with
+  `--otp-command` as well the tool moves it to the authenticator app, and
+  any other challenge, such as a code sent by text message, stays yours. In
+  a headless Chrome there is no window to finish a page in: the tool still
+  waits on a challenge that you answer elsewhere, such as the prompt on your
+  phone, but it aborts the login on the password page or the authenticator
+  code page when it did not submit the password or the code there (see
+  "Headless Chrome"),
 - any page it does not recognise: it stops acting and hands the tab to you.
   Once it has handed the tab to you (a page it does not know for 30
   seconds, a click it refused or could not finish, including a press whose
   release could not be sent, no change for 15 seconds after a click, or a
-  typed password that it did not submit or that the page did not move on
-  from for 15 seconds), it clicks and types nothing more in that run, not
+  typed password or code that it did not submit or that the page did not
+  move on from for 15 seconds), it clicks and types nothing more in that run, not
   even "Allow" on a consent page that follows. A sign-in challenge is not
   such a hand-over: after you finish the challenge, it still clicks "Allow".
   In a headless Chrome, no change after a click is not a hand-over either
@@ -170,8 +180,10 @@ A sign-in challenge other than the password page is still waited for, with
 challenge answered outside the browser, such as a prompt on your phone, can
 finish; otherwise press Ctrl-C and rerun with --headless=false`: a prompt
 that you approve on your phone moves the page on without the browser. A
-challenge that needs typing, such as a code, cannot be finished; it ends
-with the overall timeout or your Ctrl-C.
+challenge that needs typing cannot be finished by you: the authenticator
+code page aborts the login at once unless `--otp-command` submitted the code
+there, and any other one, such as a code sent by text message, ends with the
+overall timeout or your Ctrl-C.
 
 `--headless=false` changes only a Chrome that the run starts. When the
 first line says `using the dedicated Chrome that runs on port 9333
@@ -198,7 +210,8 @@ like Gecko) Chrome/<major>.0.0.0 Safari/537.36`, with the major version that
 from Chrome with a window that the tool removes: the client hints
 (`Sec-CH-UA`) name Google Chrome in either mode. Google then serves the
 regular pages, 2-Step Verification included; the tool waits on its challenge
-(approve the prompt on your phone), as on any challenge page. When the
+(approve the prompt on your phone), as on any challenge page, or, with
+`--otp-command`, types the code of the authenticator app there. When the
 version cannot be read, the Chrome keeps its own user agent, and the run
 says so; so does a run that uses an already running headless Chrome started
 without that user agent.
@@ -308,8 +321,9 @@ the password and leaves the password page to you; quit that Chrome first if
 you want the tool to type.
 
 The phone approval or any other 2-Step Verification step after the password
-is still yours. Whether Google accepts a password typed over the DevTools
-Protocol is something the first real run shows; the lines the tool prints
+is still yours, unless you also pass `--otp-command`: the tool then leaves
+the phone prompt for the authenticator app and types its code (see the flag
+under "Usage"); any other challenge stays yours. The lines the tool prints
 tell the possible outcomes apart (see "When something goes wrong").
 
 ## How it works
@@ -441,7 +455,8 @@ tell the possible outcomes apart (see "When something goes wrong").
    After the Enter, if
    the tab leaves the password page within 15 seconds, the run goes on as
    without the flag: another challenge page, such as the phone approval,
-   waits for you, and the consent page gets its "Allow" click. If the tab is
+   waits for you, unless `--otp-command` moves it to the authenticator app,
+   and the consent page gets its "Allow" click. If the tab is
    still on the password page after 15 seconds, the tool hands the tab to you.
 7. When gcloud exits, `run` closes the Chrome it started: it sends
    `Browser.close` on a DevTools connection of its own, or SIGTERM when that
@@ -553,7 +568,7 @@ on:
 |---|---|---|
 | `password page; Chrome runs headless, so this cannot be finished in the browser: rerun with --headless=false` | the tab reached the password page and the tool did not submit the password there: `--password-env` was not given, or the tool did not type (the `password: not typed` line before it says why) | run again with `--headless=false` and type the password yourself, or with `--password-env` |
 | `the login needs you in the browser, but Chrome runs headless; login aborted: rerun with --headless=false` | the tool handed the tab over, or could not attach to it, in a headless Chrome; gcloud was stopped and the tool exits 1 | run again with `--headless=false` and finish the login in the window |
-| `waiting for you: sign-in challenge; Chrome runs headless, ...` | a 2-Step Verification page in a headless Chrome | approve the prompt on your phone; for a challenge that needs typing, press Ctrl-C and run again with `--headless=false` |
+| `waiting for you: sign-in challenge; Chrome runs headless, ...` | a 2-Step Verification page in a headless Chrome | approve the prompt on your phone; for a challenge that needs typing, press Ctrl-C and run again with `--headless=false`, or, for the authenticator app, with `--otp-command` |
 | `--keep-chrome needs --headless=false: ...` | `--keep-chrome` without `--headless=false`; exit 2, nothing was started | add `--headless=false`, or drop `--keep-chrome` |
 
 A click the tool refuses on the chooser or the consent page prints why and
@@ -761,9 +776,11 @@ with `--headless=false` to type it.
   on the chooser,
   `#submit_approve_access button` or `button#submit_approve_access` on the
   consent page,
-  `input[type="password"]` on `/v3/signin/challenge/pwd`) are
+  `input[type="password"]` on `/v3/signin/challenge/pwd`, and those that
+  `--otp-command` uses, listed with the flag) are
   Google's and can change. When they do, the tool refuses the click and hands
-  the tab to you, or for the password field types nothing and waits for you;
+  the tab to you, or for the password or code field types nothing and waits
+  for you;
   it does not guess. In a headless Chrome both end the login instead.
 - A page that changes the element after it finished loading, on hover or on
   a timer, still makes the tool refuse the click, by design: the wait for the
@@ -773,14 +790,15 @@ with `--headless=false` to type it.
   reads from a page runs in an isolated world that the page's scripts cannot
   see, and the Runtime domain stays disabled.
 - It does not read button labels, so the UI language of the Google pages does
-  not matter. It is built for one user on one Mac.
-- The re-verification flow (password and phone prompt) followed by an
-  automated "Allow" has not been run against Google yet. Neither has
-  `--password-env`: whether Google's password field is the only visible
-  `input[type="password"]`, and whether Google accepts a password inserted
-  over the DevTools Protocol and submitted with an Enter key event, is
-  something the first real run shows. It was tested against local stand-in
-  pages only.
+  not matter, with one exception: with `--otp-command` it finds "Try another
+  way" on the phone prompt by its English text. It is built for one user on
+  one Mac.
+- A headless run with `--password-env` and `--otp-command` has finished a
+  login against Google with nobody at the Mac: the account row, the
+  password, the authenticator code and "Allow". The other paths, such as a
+  password that is not typed, a refused click or the waits on a challenge
+  page, were tested against local stand-in pages only, and Google can change
+  its pages at any time.
 - A headless login through the lite pages was run against Google, but gives
   credentials that an organisation with Google Cloud reauthentication has
   gcloud confirm again (see "Headless Chrome"); the headful user agent avoids
