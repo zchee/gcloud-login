@@ -100,9 +100,10 @@ type Config struct {
 	// the driver's timing.
 	Outline func(state State, outline string)
 	// OTP, when not nil, returns a one-time code of the account's
-	// authenticator app. The driver calls it once per run, when the tab
-	// shows the code page (CodePath), and types the code there as it types
-	// the password, only after it typed the password in this run.
+	// authenticator app. The driver uses it up on the first tick that sees
+	// the code page (CodePath), but calls it only when it typed the password
+	// in this run and has not handed the tab over; it then types the code
+	// there as it types the password.
 	OTP func(context.Context) (string, error)
 	// Password, when not empty, is the account password that the driver types
 	// once on the password page, under the conditions that Run states. The
@@ -347,7 +348,7 @@ func (d *Driver) Run(ctx context.Context) Result {
 			if d.cfg.Password != "" && u.Host == d.cfg.ExpectHost && u.EscapedPath() == PasswordPath {
 				pw := d.cfg.Password
 				d.cfg.Password = ""
-				switch d.enterSecret(ctx, u, preceded, passwordKind, pw) {
+				switch d.enterSecret(ctx, u, preceded, passwordKind, func(context.Context) (string, error) { return pw, nil }) {
 				case secretSubmitted:
 					submitted, submittedAt, submittedKind = u, time.Now(), passwordKind.name
 				case secretHandedOver:
@@ -371,18 +372,11 @@ func (d *Driver) Run(ctx context.Context) Result {
 			if d.cfg.OTP != nil && u.Host == d.cfg.ExpectHost && u.EscapedPath() == CodePath {
 				otp := d.cfg.OTP
 				d.cfg.OTP = nil
-				code, err := otp(ctx)
-				switch {
-				case ctx.Err() != nil:
-				case err != nil:
-					d.cfg.Say("code: not typed: %s", err.Error())
-				default:
-					switch d.enterSecret(ctx, u, d.res.PasswordTyped && !d.res.HandedOver, codeKind, code) {
-					case secretSubmitted:
-						submitted, submittedAt, submittedKind = u, time.Now(), codeKind.name
-					case secretHandedOver:
-						waitSaid = true
-					}
+				switch d.enterSecret(ctx, u, d.res.PasswordTyped && !d.res.HandedOver, codeKind, otp) {
+				case secretSubmitted:
+					submitted, submittedAt, submittedKind = u, time.Now(), codeKind.name
+				case secretHandedOver:
+					waitSaid = true
 				}
 			}
 			switch {
@@ -963,16 +957,21 @@ var (
 	}
 )
 
-// enterSecret makes the run's one attempt to type secret, the password or the
-// one-time code as k says, on the page u of k, which this tick read from the
-// browser: u has the sign-in host and exactly k.path. preceded says whether
-// the page follows this run's own steps: for the password, that this run's
-// click on the account row directly preceded the page, by the rule of
+// enterSecret makes the run's one attempt to type a secret, the password or
+// the one-time code as k says, on the page u of k, which this tick read from
+// the browser: u has the sign-in host and exactly k.path. preceded says
+// whether the page follows this run's own steps: for the password, that this
+// run's click on the account row directly preceded the page, by the rule of
 // afterTick; for the code, that this run typed the password. The caller uses
 // up the secret whatever the outcome.
 //
-// Nothing is typed unless the tab was not handed over before, preceded holds,
-// and the guarded click on the field succeeds, which requires a document that
+// The function secret gives the text to type. It is called only when the tab
+// was not handed over before and preceded holds, so that a command that
+// prints the one-time code runs only then. An error from it prints "<name>:
+// not typed" with its text; a run that ended during the call prints nothing.
+//
+// Nothing is typed unless secret gave a text and the guarded click on the
+// field succeeds, which requires a document that
 // finished loading within the settle timeout, exactly one visible field of k
 // that is neither disabled nor read-only and that passes the hit test, the tab
 // still at u, and the press margin before the deadline. After the click the
@@ -994,7 +993,7 @@ var (
 //
 // No error message of the DevTools calls is ever printed: they come from the
 // browser and could quote what was sent. Only the Go type of an error is.
-func (d *Driver) enterSecret(ctx context.Context, u *url.URL, preceded bool, k secretKind, secret string) secretOutcome {
+func (d *Driver) enterSecret(ctx context.Context, u *url.URL, preceded bool, k secretKind, secret func(context.Context) (string, error)) secretOutcome {
 	notTyped := func(reason string) secretOutcome {
 		if ctx.Err() == nil {
 			d.cfg.Say("%s: not typed: %s", k.name, reason)
@@ -1006,6 +1005,13 @@ func (d *Driver) enterSecret(ctx context.Context, u *url.URL, preceded bool, k s
 		return notTyped("the tab was handed to you earlier in this run")
 	case !preceded:
 		return notTyped(k.unpreceded)
+	}
+	text, err := secret(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return secretNotTyped
+	case err != nil:
+		return notTyped(err.Error())
 	}
 
 	c := d.guardedClick(ctx, k.name+" field", k.selector, "", true, u)
@@ -1057,11 +1063,11 @@ func (d *Driver) enterSecret(ctx context.Context, u *url.URL, preceded bool, k s
 	}
 
 	n := 0
-	for _, r := range secret {
+	for _, r := range text {
 		n += utf16.RuneLen(r)
 	}
 	ictx, cancel := linked(ctx, d.tab.ctx, callTimeout)
-	err = dispatch(ictx, input.InsertText, input.InsertTextParams{Text: secret})
+	err = dispatch(ictx, input.InsertText, input.InsertTextParams{Text: text})
 	cancel()
 	// From here on the text may be in the field, so every outcome hands the
 	// tab over and prints its line, also once ctx has ended.

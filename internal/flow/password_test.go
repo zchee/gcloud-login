@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -633,6 +634,10 @@ func TestDriverPassword(t *testing.T) {
 		deadline time.Duration
 		// noPassword runs the driver without a password, as without the flag.
 		noPassword bool
+		// otp gives the driver a source of one-time codes, as --otp-command
+		// does, and wantOTPRuns is how often the driver may call it.
+		otp         bool
+		wantOTPRuns int32
 		// https leaves the driver's scheme unset, so that it expects https.
 		https bool
 		// settle is the driver's SettleTimeout; one second when zero.
@@ -957,6 +962,19 @@ func TestDriverPassword(t *testing.T) {
 			wantRequests: []string{"/o/oauth2/auth", ChooserPath, bounceChallengePath, PasswordPath, ConsentPath},
 			wantHits:     1,
 		},
+		"error: the code page before the password was typed: the OTP command does not run": {
+			opt: pwOptions{afterChooser: bounceChallengePath},
+			otp: true,
+			run: func(t *testing.T, f *pwFixture, out *lockedBuffer, stop func()) {
+				waitLine(t, out, 30*time.Second, "page: human-wait")
+				f.seenNow()
+				humanFinishes(waiting, precede)(t, f, out, stop)
+			},
+			want:         Result{AccountClicked: true, AllowClicked: true, WaitedForHuman: true, Done: true},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, bounceChallengePath, PasswordPath, ConsentPath},
+			wantLines:    []string{"code: not typed: this run did not type the password before the page"},
+			wantHits:     1,
+		},
 		"error: the tab was handed over before the password page: nothing typed": {
 			opt: pwOptions{chooser: chooserInert},
 			run: func(t *testing.T, f *pwFixture, out *lockedBuffer, stop func()) {
@@ -1142,6 +1160,13 @@ func TestDriverPassword(t *testing.T) {
 			if tt.noPassword {
 				cfg.Password = ""
 			}
+			var otpRuns atomic.Int32
+			if tt.otp {
+				cfg.OTP = func(context.Context) (string, error) {
+					otpRuns.Add(1)
+					return "123456", nil
+				}
+			}
 			if tt.https {
 				cfg.ExpectScheme = ""
 			}
@@ -1179,6 +1204,9 @@ func TestDriverPassword(t *testing.T) {
 			t.Logf("driver output:\n%s", strings.ReplaceAll(output, pwCanary, "<password>"))
 			if diff := gocmp.Diff(tt.want, res); diff != "" {
 				t.Errorf("Result mismatch (-want +got):\n%s", diff)
+			}
+			if got := otpRuns.Load(); got != tt.wantOTPRuns {
+				t.Errorf("the OTP command ran %d time(s), want %d", got, tt.wantOTPRuns)
 			}
 			// An attempt is made on the first sight of the password page on the
 			// sign-in host, whatever its outcome, and uses the password up.
