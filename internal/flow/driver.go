@@ -28,6 +28,16 @@ const (
 	DefaultStuckAfter    = 30 * time.Second
 	DefaultNoChangeAfter = 15 * time.Second
 	DefaultSettleTimeout = 5 * time.Second
+	// DefaultEnableTimeout bounds the wait for a matched element that is
+	// disabled to become enabled. Google's consent page can keep "Allow"
+	// disabled for a moment after it loaded, and a press on a disabled
+	// button does nothing.
+	DefaultEnableTimeout = 15 * time.Second
+	// DefaultPendingTimeout bounds, in a headless Chrome, the wait after an
+	// acknowledged click for the page to move on by itself, counted from
+	// the click. Nobody can act in the tab, so a press the page ignored
+	// ends the login then instead of at the overall timeout.
+	DefaultPendingTimeout = 60 * time.Second
 )
 
 const (
@@ -89,18 +99,25 @@ type Config struct {
 	// for the load, by up to SettleTimeout, is the one change it makes to
 	// the driver's timing.
 	Outline func(state State, outline string)
+	// OTP, when not nil, returns a one-time code of the account's
+	// authenticator app. The driver calls it once per run, when the tab
+	// shows the code page (CodePath), and types the code there as it types
+	// the password, only after it typed the password in this run.
+	OTP func(context.Context) (string, error)
 	// Password, when not empty, is the account password that the driver types
 	// once on the password page, under the conditions that Run states. The
 	// driver drops its own reference at that attempt, whatever its outcome.
 	// Watch never needs it.
 	Password string
 
-	// PollInterval, StuckAfter, NoChangeAfter and SettleTimeout default to
-	// the Default values when zero.
-	PollInterval  time.Duration
-	StuckAfter    time.Duration
-	NoChangeAfter time.Duration
-	SettleTimeout time.Duration
+	// PollInterval, StuckAfter, NoChangeAfter, SettleTimeout, EnableTimeout
+	// and PendingTimeout default to the Default values when zero.
+	PollInterval   time.Duration
+	StuckAfter     time.Duration
+	NoChangeAfter  time.Duration
+	SettleTimeout  time.Duration
+	EnableTimeout  time.Duration
+	PendingTimeout time.Duration
 }
 
 // Result says what the driver did.
@@ -111,6 +128,8 @@ type Result struct {
 	// PasswordTyped is true when Input.insertText with the password was
 	// acknowledged by the browser, whatever happened afterwards.
 	PasswordTyped bool
+	// CodeTyped is the same for the one-time code.
+	CodeTyped bool
 	// AllowClicked is true when the press on "Allow" was acknowledged.
 	AllowClicked bool
 	// WaitedForHuman is true when the driver said that it waits for the human
@@ -157,6 +176,8 @@ func NewDriver(cfg Config, tab *Tab) (*Driver, error) {
 	cfg.StuckAfter = cmpOr(cfg.StuckAfter, DefaultStuckAfter)
 	cfg.NoChangeAfter = cmpOr(cfg.NoChangeAfter, DefaultNoChangeAfter)
 	cfg.SettleTimeout = cmpOr(cfg.SettleTimeout, DefaultSettleTimeout)
+	cfg.EnableTimeout = cmpOr(cfg.EnableTimeout, DefaultEnableTimeout)
+	cfg.PendingTimeout = cmpOr(cfg.PendingTimeout, DefaultPendingTimeout)
 	return &Driver{cfg: cfg, accountSel: sel, tab: tab}, nil
 }
 
@@ -201,7 +222,8 @@ func (d *Driver) Run(ctx context.Context) Result {
 		// page of an acknowledged click for NoChangeAfter, until the tab
 		// shows another page. The page may still move on by itself, and
 		// nobody else acts in the tab, so it is not a hand-over: the driver
-		// says so once and goes on reading the tab.
+		// says so once and goes on reading the tab, until PendingTimeout
+		// after the click, when it hands over.
 		pressPending bool
 		// afterAccount is true while every tick since this run's
 		// acknowledged press on the account row is one that afterTick keeps.
@@ -210,6 +232,12 @@ func (d *Driver) Run(ctx context.Context) Result {
 		// until the tab leaves it or the wait for that ends.
 		submitted   *url.URL
 		submittedAt time.Time
+		// submittedKind names what was submitted there, "password" or
+		// "code".
+		submittedKind = passwordKind.name
+		// switched records the challenge pages on which the driver tried
+		// to switch to the authenticator app.
+		switched = map[string]bool{}
 	)
 	// ended returns the result once ctx has ended. A submit whose outcome the
 	// driver did not see yet gets its line even then, chosen after the final
@@ -220,9 +248,9 @@ func (d *Driver) Run(ctx context.Context) Result {
 		switch {
 		case submitted == nil:
 		case u != nil && !sameDoc(submitted, u):
-			d.cfg.Say("password: typed; the page moved on")
+			d.cfg.Say("%s: typed; the page moved on", submittedKind)
 		default:
-			d.cfg.Say("password: typed and submitted; the run ended before the page changed")
+			d.cfg.Say("%s: typed and submitted; the run ended before the page changed", submittedKind)
 		}
 		return d.res
 	}
@@ -297,11 +325,11 @@ func (d *Driver) Run(ctx context.Context) Result {
 		if submitted != nil {
 			switch {
 			case !sameDoc(submitted, u):
-				d.cfg.Say("password: typed; the page moved on")
+				d.cfg.Say("%s: typed; the page moved on", submittedKind)
 				submitted = nil
 			case now.Sub(submittedAt) >= d.cfg.NoChangeAfter:
 				d.front(ctx)
-				d.cfg.Say("password: typed, but the page did not move on%s", d.finish())
+				d.cfg.Say("%s: typed, but the page did not move on%s", submittedKind, d.finish())
 				d.res.HandedOver = true
 				submitted, waitSaid = nil, true
 			}
@@ -313,11 +341,44 @@ func (d *Driver) Run(ctx context.Context) Result {
 			return d.res
 		case StateHumanWait:
 			if d.cfg.Password != "" && u.Host == d.cfg.ExpectHost && u.EscapedPath() == PasswordPath {
-				switch d.enterPassword(ctx, u, preceded) {
+				pw := d.cfg.Password
+				d.cfg.Password = ""
+				switch d.enterSecret(ctx, u, preceded, passwordKind, pw) {
 				case passwordSubmitted:
-					submitted, submittedAt = u, time.Now()
+					submitted, submittedAt, submittedKind = u, time.Now(), passwordKind.name
 				case passwordHandedOver:
 					waitSaid = true
+				}
+			}
+			// With a code at hand, the phone prompt is left for the
+			// authenticator app: "Try another way" on the prompt page, then
+			// the app on the list of challenges. A failed switch is no
+			// hand-over: the prompt still waits for the phone.
+			if d.cfg.OTP != nil && d.res.PasswordTyped && !d.res.HandedOver && u.Host == d.cfg.ExpectHost {
+				switch {
+				case u.EscapedPath() == PromptPath && !switched[PromptPath]:
+					switched[PromptPath] = true
+					waitSaid = d.switchClick(ctx, "another way", AnotherWaySelector, AnotherWayText, u) || waitSaid
+				case u.EscapedPath() == SelectionPath && !switched[SelectionPath]:
+					switched[SelectionPath] = true
+					waitSaid = d.switchClick(ctx, "authenticator app", AuthenticatorSelector, "", u) || waitSaid
+				}
+			}
+			if d.cfg.OTP != nil && u.Host == d.cfg.ExpectHost && u.EscapedPath() == CodePath {
+				otp := d.cfg.OTP
+				d.cfg.OTP = nil
+				code, err := otp(ctx)
+				switch {
+				case ctx.Err() != nil:
+				case err != nil:
+					d.cfg.Say("code: not typed: %s", err.Error())
+				default:
+					switch d.enterSecret(ctx, u, d.res.PasswordTyped && !d.res.HandedOver, codeKind, code) {
+					case passwordSubmitted:
+						submitted, submittedAt, submittedKind = u, time.Now(), codeKind.name
+					case passwordHandedOver:
+						waitSaid = true
+					}
 				}
 			}
 			switch {
@@ -325,8 +386,12 @@ func (d *Driver) Run(ctx context.Context) Result {
 			case d.cfg.Headless && d.res.HandedOver:
 				// The hand-over already said that the login stops; Run
 				// returns at the end of this tick.
-			case d.cfg.Headless && u.EscapedPath() == PasswordPath:
-				d.cfg.Say("password page%s", d.finish())
+			case d.cfg.Headless && (u.EscapedPath() == PasswordPath || u.EscapedPath() == CodePath):
+				kind := passwordKind.name
+				if u.EscapedPath() == CodePath {
+					kind = codeKind.name
+				}
+				d.cfg.Say("%s page%s", kind, d.finish())
 				d.res.HandedOver = true
 			case !waitSaid:
 				d.front(ctx)
@@ -350,8 +415,12 @@ func (d *Driver) Run(ctx context.Context) Result {
 					}
 				}
 			case clickedDoc != nil && time.Since(clickedAt) >= d.cfg.NoChangeAfter && d.cfg.Headless:
-				if !pressPending {
-					d.cfg.Say("no change after the click; Chrome runs headless, so the tool waits for the page to move on by itself: if it does not, press Ctrl-C and rerun with --headless=false")
+				switch {
+				case time.Since(clickedAt) >= d.cfg.PendingTimeout:
+					d.cfg.Say("no change within %s after the click%s", d.cfg.PendingTimeout, d.finish())
+					d.res.HandedOver = true
+				case !pressPending:
+					d.cfg.Say("no change after the click; Chrome runs headless, so the tool waits up to %s after the click for the page to move on by itself", d.cfg.PendingTimeout)
 					pressPending = true
 				}
 			case clickedDoc != nil && time.Since(clickedAt) >= d.cfg.NoChangeAfter:
@@ -496,8 +565,10 @@ func (d *Driver) final() *url.URL {
 // path of the page; for a form its method, the path of its action and the
 // flowName of its query; for an input, button, link, link-like or
 // button-like element, or one with data-email, data-identifier or an id
-// starting with "submit", its tag, its id, name, type and role, the names of
-// its data- attributes and whether it is rendered. A tag, path, flowName,
+// starting with "submit" or one that names a sign-in challenge
+// (data-challengetype, data-challengeid, data-action), its tag, its id, name,
+// type, role, jsname and those three data- values, the names of
+// its data- attributes, whether it is rendered and whether it is disabled. A tag, path, flowName,
 // attribute value or attribute name is given only when it is made of letters, digits and
 // "/_-[]." and has no run of six or more digits; anything else stands as
 // "<other>". For an element that announces messages (aria-live or
@@ -516,13 +587,14 @@ const outlineJS = `(() => {
     const a = f.getAttribute("action") || location.href;
     out.push("form method=" + word(f.method, 10) + " action=" + path(a) + (flow(a) ? " flowName=" + flow(a) : ""));
   }
-  const sel = "input,button,a,[role=button],[role=link],[data-email],[data-identifier],[id^=submit]";
+  const sel = "input,button,a,[role=button],[role=link],[data-email],[data-identifier],[id^=submit],[data-challengetype],[data-challengeid],[data-action]";
   for (const e of document.querySelectorAll(sel)) {
     const st = getComputedStyle(e);
     const shown = e.getClientRects().length > 0 && st.visibility !== "hidden" && st.display !== "none";
-    const at = ["id", "name", "type", "role"].filter(k => e.hasAttribute(k)).map(k => k + "=" + word(e.getAttribute(k), 40)).join(" ");
+    const at = ["id", "name", "type", "role", "jsname", "data-challengetype", "data-challengeid", "data-action"].filter(k => e.hasAttribute(k)).map(k => k + "=" + word(e.getAttribute(k), 40)).join(" ");
     const data = [...e.attributes].map(x => x.name).filter(n => n.startsWith("data-")).map(n => word(n, 40)).join(",");
-    out.push("  " + word(e.tagName.toLowerCase(), 20) + (at ? " " + at : "") + (data ? " data:" + data : "") + (shown ? " shown" : " hidden"));
+    const off = e.matches(":disabled") || e.getAttribute("aria-disabled") === "true";
+    out.push("  " + word(e.tagName.toLowerCase(), 20) + (at ? " " + at : "") + (data ? " data:" + data : "") + (shown ? " shown" : " hidden") + (off ? " disabled" : ""));
   }
   for (const e of document.querySelectorAll("[aria-live],[role=alert]")) {
     const st = getComputedStyle(e);
@@ -568,6 +640,19 @@ func (d *Driver) outline(ctx context.Context, u *url.URL) (text string, loader c
 		return "", "", false
 	}
 	return res.Lines, loader, true
+}
+
+// switchClick clicks the element on the way to the authenticator code page
+// and prints one line. A refusal or a failed press is reported and is no
+// hand-over: the page still waits for the human, or for the phone. It
+// reports whether the press was acknowledged, so that the page is not
+// announced as one that waits for the human.
+func (d *Driver) switchClick(ctx context.Context, kind, sel, text string, before *url.URL) bool {
+	c := d.guardedClickText(ctx, kind, sel, text, false, before)
+	if c.refused != "" {
+		d.cfg.Say("%s: not clicking: %s; waiting for the prompt on your phone", kind, c.refused)
+	}
+	return c.sent && c.perr == nil
 }
 
 // finish ends the line that hands the tab to the human: it says where to go
@@ -629,12 +714,21 @@ type clickOutcome struct {
 // the document to finish loading, resolve the selector and inspect every
 // match, scroll into view, compute the click point, move the mouse there,
 // wait, recompute the point and require that it did not move, hit-test the
-// point, re-check the tab and its URL, check the deadline, press, release.
+// point (repeating these steps while the element is still moving, covered or
+// not rendered, up to the settle timeout), and then re-check the tab and its
+// URL, check the deadline, press, release.
 // With field set, the one visible match must also be a form field that is
 // neither disabled nor read-only. A failed step refuses the click and sends
 // nothing more; the click is not retried. Once the press was sent, it prints
 // one line about the press and the release under the name kind.
 func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool, before *url.URL) clickOutcome {
+	return d.guardedClickText(ctx, kind, sel, "", field, before)
+}
+
+// guardedClickText is guardedClick for the elements that sel matches and
+// whose text, trimmed, is exactly text, when text is not empty. The text is
+// compared in the driver and never printed.
+func (d *Driver) guardedClickText(ctx context.Context, kind, sel, text string, field bool, before *url.URL) clickOutcome {
 	refuse := func(reason string) clickOutcome {
 		if ctx.Err() != nil {
 			return clickOutcome{}
@@ -665,18 +759,28 @@ func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool,
 		idx      = -1
 		visible  int
 	)
-	settle := time.Now().Add(d.cfg.SettleTimeout)
+	start := time.Now()
+	settle, enable := start.Add(d.cfg.SettleTimeout), start.Add(d.cfg.EnableTimeout)
 	for {
 		// Every pass starts afresh, so that idx always indexes the checks
 		// of this pass, also after a query that failed or came back
 		// incomplete.
 		idx, visible = -1, 0
 		nodes, checks, complete, err = d.query(ctx, sel)
+		if err == nil && complete && text != "" {
+			nodes, checks = withText(nodes, checks, text)
+		}
 		if err == nil && complete {
 			idx, visible = onlyVisible(checks)
 		}
-		ready := idx >= 0 && (!field || !checks[idx].Disabled && !checks[idx].ReadOnly)
-		if err != nil || ready || time.Now().After(settle) || sleep(ctx, d.cfg.PollInterval) != nil {
+		ready := idx >= 0 && !checks[idx].Disabled && (!field || !checks[idx].ReadOnly)
+		// A single visible element that is only disabled gets the longer
+		// wait: it is the element, and it is about to become usable.
+		limit := settle
+		if idx >= 0 && checks[idx].Disabled && (!field || !checks[idx].ReadOnly) {
+			limit = enable
+		}
+		if err != nil || ready || time.Now().After(limit) || sleep(ctx, d.cfg.PollInterval) != nil {
 			break
 		}
 	}
@@ -691,6 +795,8 @@ func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool,
 		return refuse(fmt.Sprintf("%d element(s) matched, %d visible; need exactly one visible", len(nodes), visible))
 	case field && checks[idx].Disabled:
 		return refuse("the field is disabled")
+	case checks[idx].Disabled:
+		return refuse("the element is disabled")
 	case field && checks[idx].ReadOnly:
 		return refuse("the field is read-only")
 	}
@@ -699,45 +805,77 @@ func (d *Driver) guardedClick(ctx context.Context, kind, sel string, field bool,
 	if err := d.scrollIntoView(ctx, node); err != nil {
 		return refuse("scrolling into view failed" + diag.Describe(err))
 	}
-	x1, y1, inside, err := d.clickPoint(ctx, node)
-	switch {
-	case err != nil:
-		return refuse("computing the click point failed" + diag.Describe(err))
-	case !inside:
-		return refuse("the click point is outside the element box")
-	}
-
 	// Hovering can make a page move or replace the element, so the pointer
 	// goes to the point first and the point is computed again afterwards.
-	mctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
-	err = chromedp.Do(mctx, chromedp.MouseEvent(chromedp.MouseMoved, x1, y1))
-	cancel()
-	if err != nil {
-		return refuse("moving the mouse failed" + diag.Describe(err))
-	}
-	if sleep(ctx, hoverWait) != nil {
-		return clickOutcome{}
-	}
-	x, y, inside, err := d.clickPoint(ctx, node)
-	switch {
-	case err != nil:
-		return refuse("recomputing the click point failed" + diag.Describe(err))
-	case drifted(x1, y1, x, y):
-		return refuse("the element moved")
-	case !inside:
-		return refuse("the click point is outside the element box")
-	}
-
-	// A click that lands on an overlay or an extension's element looks the
-	// same as a click the page ignored, unless the target is checked first.
-	hit, err := d.hitTest(ctx, node, x, y)
-	switch {
-	case err != nil:
-		return refuse("the hit test failed" + diag.Describe(err))
-	case !rendered(hit.Visibility, hit.Display):
-		return refuse("the element is not rendered")
-	case hit.Hit != "self" && hit.Hit != "descendant":
-		return refuse("another element is at the click point")
+	// An element that is still moving, as a field does while the page
+	// animates it in, is measured again until it holds still, for up to
+	// the settle timeout; until then only the pointer moves, and no button
+	// is pressed.
+	var x, y float64
+	steady := time.Now().Add(d.cfg.SettleTimeout)
+	// unsteady is why the last pass did not accept the point; it is the
+	// refusal once the settle timeout is over.
+	unsteady := "the element moved"
+	for tries := 0; ; tries++ {
+		if tries > 0 && time.Now().After(steady) {
+			return refuse(unsteady)
+		}
+		x1, y1, inside, err := d.clickPoint(ctx, node)
+		switch {
+		case err != nil:
+			return refuse("computing the click point failed" + diag.Describe(err))
+		case !inside:
+			return refuse("the click point is outside the element box")
+		}
+		mctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
+		err = chromedp.Do(mctx, chromedp.MouseEvent(chromedp.MouseMoved, x1, y1))
+		cancel()
+		if err != nil {
+			return refuse("moving the mouse failed" + diag.Describe(err))
+		}
+		if sleep(ctx, hoverWait) != nil {
+			return clickOutcome{}
+		}
+		x, y, inside, err = d.clickPoint(ctx, node)
+		switch {
+		case err != nil:
+			return refuse("recomputing the click point failed" + diag.Describe(err))
+		case !drifted(x1, y1, x, y) && !inside:
+			return refuse("the click point is outside the element box")
+		case !drifted(x1, y1, x, y):
+		case time.Now().After(steady):
+			return refuse("the element moved")
+		default:
+			unsteady = "the element moved"
+			continue
+		}
+		// A click that lands on an overlay or an extension's element looks
+		// the same as a click the page ignored, unless the target is checked
+		// first. A page that slides a new view in over the old one covers
+		// the element for a moment, so a covered or unrendered element is
+		// measured again, like a moving one, until the settle timeout.
+		hit, err := d.hitTest(ctx, node, x, y)
+		switch {
+		case err != nil:
+			return refuse("the hit test failed" + diag.Describe(err))
+		case hit.Disabled:
+			return refuse("the element became disabled")
+		case rendered(hit.Visibility, hit.Display) && (hit.Hit == "self" || hit.Hit == "descendant"):
+		case time.Now().After(steady) && !rendered(hit.Visibility, hit.Display):
+			return refuse("the element is not rendered")
+		case time.Now().After(steady):
+			return refuse("another element is at the click point")
+		default:
+			unsteady = "another element is at the click point"
+			if !rendered(hit.Visibility, hit.Display) {
+				unsteady = "the element is not rendered"
+			}
+			if sleep(ctx, d.cfg.PollInterval) != nil {
+				return clickOutcome{}
+			}
+			continue
+		}
+		break
 	}
 
 	// The page may have moved on while the element was looked up. Only the
@@ -799,7 +937,8 @@ var enterKey = [2]input.DispatchKeyEventParams{
 	{Type: input.DispatchKeyEventTypeKeyUp, Key: "Enter", Code: "Enter", WindowsVirtualKeyCode: 13, NativeVirtualKeyCode: 13},
 }
 
-// enterPassword makes the run's one attempt to type the password on the
+// enterSecret makes the run's one attempt to type the password (or, with
+// codeKind, the one-time code) on the
 // password page u, which this tick read from the browser: u has the sign-in
 // host and exactly PasswordPath. preceded says whether this run's click on the
 // account row directly preceded the page, by the rule of afterTick. The
@@ -829,12 +968,39 @@ var enterKey = [2]input.DispatchKeyEventParams{
 //
 // No error message of the DevTools calls is ever printed: they come from the
 // browser and could quote what was sent. Only the Go type of an error is.
-func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) passwordOutcome {
-	pw := d.cfg.Password
-	d.cfg.Password = ""
+// secretKind is what enterSecret types and where: the account password on
+// the password page, or a one-time code on the authenticator code page.
+type secretKind struct {
+	// name starts every line, "password" or "code".
+	name string
+	// selector matches the field, inputType is its type.
+	selector, inputType string
+	// path is the escaped path of the page.
+	path string
+	// unpreceded is the reason not to type when the page does not follow
+	// this run's own steps.
+	unpreceded string
+	// typed records in the result that the text was inserted.
+	typed func(*Result)
+}
+
+var (
+	passwordKind = secretKind{
+		name: "password", selector: PasswordSelector, inputType: "password", path: PasswordPath,
+		unpreceded: "this run's click on the account row did not directly precede the page",
+		typed:      func(r *Result) { r.PasswordTyped = true },
+	}
+	codeKind = secretKind{
+		name: "code", selector: CodeSelector, inputType: "tel", path: CodePath,
+		unpreceded: "this run did not type the password before the page",
+		typed:      func(r *Result) { r.CodeTyped = true },
+	}
+)
+
+func (d *Driver) enterSecret(ctx context.Context, u *url.URL, preceded bool, k secretKind, pw string) passwordOutcome {
 	notTyped := func(reason string) passwordOutcome {
 		if ctx.Err() == nil {
-			d.cfg.Say("password: not typed: %s", reason)
+			d.cfg.Say("%s: not typed: %s", k.name, reason)
 		}
 		return passwordNotTyped
 	}
@@ -842,10 +1008,10 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case d.res.HandedOver:
 		return notTyped("the tab was handed to you earlier in this run")
 	case !preceded:
-		return notTyped("this run's click on the account row did not directly precede the page")
+		return notTyped(k.unpreceded)
 	}
 
-	c := d.guardedClick(ctx, "password field", PasswordSelector, true, u)
+	c := d.guardedClick(ctx, k.name+" field", k.selector, true, u)
 	switch {
 	case !c.sent && c.refused == "":
 		return passwordNotTyped
@@ -865,7 +1031,7 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	case !sameDoc(u, now):
 		return notTyped("the page changed after the click")
 	}
-	f, err := inWorld[*fieldCheck](ctx, d, c.node, focusJS)
+	f, err := inWorld[*fieldCheck](ctx, d, c.node, focusJS, k.inputType)
 	switch {
 	case err != nil:
 		return notTyped("the field cannot be checked after the click" + diag.Describe(err))
@@ -880,14 +1046,14 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	}
 	// The document in which the field was checked, as ensureWorld read it.
 	loader := d.world.loader
-	same, err := d.passwordFrame(ctx, loader)
+	same, err := d.signinFrame(ctx, loader, k.path)
 	switch {
 	case ctx.Err() != nil:
 		return passwordNotTyped
 	case err != nil:
 		return notTyped("the main frame cannot be read" + diag.Describe(err))
 	case !same:
-		return notTyped("the main frame is not the password page of the sign-in origin")
+		return notTyped("the main frame is not the " + k.name + " page of the sign-in origin")
 	}
 	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
 		return notTyped("too close to the overall deadline after the click")
@@ -912,39 +1078,39 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	}
 	switch {
 	case interrupted(err):
-		return stop("password: typing outcome unknown, interrupted during dispatch")
+		return stop("%s: typing outcome unknown, interrupted during dispatch", k.name)
 	case err != nil:
-		return stop("password: typing failed%s%s", diag.Describe(err), d.finish())
+		return stop("%s: typing failed%s%s", k.name, diag.Describe(err), d.finish())
 	}
-	d.res.PasswordTyped = true
+	k.typed(&d.res)
 	const (
-		ended     = "password: typed; the run ended before Enter was sent"
-		frameGone = "password: typed, but the main frame is no longer the password page of the sign-in origin; no Enter sent%s"
+		ended     = "%s: typed; the run ended before Enter was sent"
+		frameGone = "%s: typed, but the main frame is no longer the %s page of the sign-in origin; no Enter sent%s"
 	)
 
-	same, err = d.passwordFrame(ctx, loader)
+	same, err = d.signinFrame(ctx, loader, k.path)
 	switch {
 	case ctx.Err() != nil:
-		return stop(ended)
+		return stop(ended, k.name)
 	case err != nil:
-		return stop("password: typed, but the main frame cannot be read%s; no Enter sent%s", diag.Describe(err), d.finish())
+		return stop("%s: typed, but the main frame cannot be read%s; no Enter sent%s", k.name, diag.Describe(err), d.finish())
 	case !same:
-		return stop(frameGone, d.finish())
+		return stop(frameGone, k.name, k.name, d.finish())
 	}
 	// Only the length goes into the page, and only a boolean comes back. The
 	// world the check ran in must still belong to the document read above: a
 	// document that committed after the main-frame check is caught here even
 	// when the field could still be resolved.
-	took, err := inWorld[bool](ctx, d, c.node, tookJS, n)
+	took, err := inWorld[bool](ctx, d, c.node, tookJS, n, k.inputType)
 	switch {
 	case ctx.Err() != nil:
-		return stop(ended)
+		return stop(ended, k.name)
 	case err != nil:
-		return stop("password: typed, but the field cannot be checked%s; no Enter sent%s", diag.Describe(err), d.finish())
+		return stop("%s: typed, but the field cannot be checked%s; no Enter sent%s", k.name, diag.Describe(err), d.finish())
 	case d.world.loader != loader:
-		return stop(frameGone, d.finish())
+		return stop(frameGone, k.name, k.name, d.finish())
 	case !took:
-		return stop("password: the field did not take the typed text; no Enter sent%s", d.finish())
+		return stop("%s: the field did not take the typed text; no Enter sent%s", k.name, d.finish())
 	}
 	// The press is attempted only while the run lasts. This is the last check
 	// of the run's end before it, and it comes before the deadline check, so
@@ -953,10 +1119,10 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	// neither the press nor its release is sent. A run that ends after it can
 	// still have the press written to the tab, and the release then follows.
 	if ctx.Err() != nil {
-		return stop(ended)
+		return stop(ended, k.name)
 	}
 	if deadline, ok := ctx.Deadline(); ok && !enoughTime(time.Now(), deadline, pressMargin) {
-		return stop("password: typed, but too close to the overall deadline to send Enter%s", d.finish())
+		return stop("%s: typed, but too close to the overall deadline to send Enter%s", k.name, d.finish())
 	}
 
 	kctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
@@ -971,13 +1137,13 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 	cancel()
 	switch {
 	case interrupted(kerr):
-		return stop("password: typed, Enter outcome unknown, interrupted during dispatch")
+		return stop("%s: typed, Enter outcome unknown, interrupted during dispatch", k.name)
 	case kerr != nil:
-		return stop("password: typed, sending Enter failed%s%s", diag.Describe(kerr), d.finish())
+		return stop("%s: typed, sending Enter failed%s%s", k.name, diag.Describe(kerr), d.finish())
 	case uerr != nil:
-		return stop("password: typed, Enter sent, releasing the key failed%s%s", diag.Describe(uerr), d.finish())
+		return stop("%s: typed, Enter sent, releasing the key failed%s%s", k.name, diag.Describe(uerr), d.finish())
 	}
-	d.cfg.Say("password: typed and submitted")
+	d.cfg.Say("%s: typed and submitted", k.name)
 	return passwordSubmitted
 }
 
@@ -985,15 +1151,15 @@ func (d *Driver) enterPassword(ctx context.Context, u *url.URL, preceded bool) p
 // frame.
 var errNoMainFrame = errors.New("no main frame in the frame tree")
 
-// passwordFrame reads the tab's main frame with Page.getFrameTree and reports
-// whether it is the password page of the sign-in origin in the document that
+// signinFrame reads the tab's main frame with Page.getFrameTree and reports
+// whether it is the page at path of the sign-in origin in the document that
 // loader names: security origin ExpectScheme://ExpectHost, an address with
-// that scheme and host and exactly PasswordPath, and that loader. The browser
+// that scheme and host and exactly path, and that loader. The browser
 // can report the address and the loader of a navigation that has started but
 // not committed yet, which then does not match: this check is meant to fail
 // whenever the tab may not show the field that was checked. An answer without
 // a main frame is an error, as a failed read is.
-func (d *Driver) passwordFrame(ctx context.Context, loader cdp.LoaderID) (bool, error) {
+func (d *Driver) signinFrame(ctx context.Context, loader cdp.LoaderID, path string) (bool, error) {
 	fctx, cancel := linked(ctx, d.tab.ctx, callTimeout)
 	defer cancel()
 	f, err := chromedp.Run(fctx, func(ctx context.Context, t *chromedp.Target) (*cdp.Frame, error) {
@@ -1011,7 +1177,7 @@ func (d *Driver) passwordFrame(ctx context.Context, loader cdp.LoaderID) (bool, 
 	}
 	fu, err := url.Parse(f.URL)
 	return err == nil && f.LoaderID == loader && f.SecurityOrigin == d.cfg.ExpectScheme+"://"+d.cfg.ExpectHost &&
-		fu.Scheme == d.cfg.ExpectScheme && fu.Host == d.cfg.ExpectHost && fu.EscapedPath() == PasswordPath, nil
+		fu.Scheme == d.cfg.ExpectScheme && fu.Host == d.cfg.ExpectHost && fu.EscapedPath() == path, nil
 }
 
 // dispatch sends one command of the Input domain to the tab of ctx.
@@ -1036,9 +1202,9 @@ type fieldCheck struct {
 // disabled, which :disabled also says of a field inside a disabled fieldset,
 // or read-only; and whether its value is empty. The value itself never leaves
 // the page.
-const focusJS = `function() {
-  const focused = this.isConnected && this.getRootNode().activeElement === this && this.type === 'password';
-  return {focused, disabled: this.matches(':disabled'), readOnly: this.readOnly === true, empty: this.value.length === 0};
+const focusJS = `function(t) {
+  const focused = this.isConnected && this.getRootNode().activeElement === this && this.type === t;
+  return {focused, disabled: this.matches(':disabled') || this.getAttribute('aria-disabled') === 'true', readOnly: this.readOnly === true, empty: this.value.length === 0};
 }`
 
 // tookJS runs in the isolated world with this bound to the password field and
@@ -1046,8 +1212,8 @@ const focusJS = `function() {
 // field is still the focused password field, neither disabled nor read-only,
 // and its value has exactly n code units. The value itself never leaves the
 // page.
-const tookJS = `function(n) {
-  return this.isConnected && this.getRootNode().activeElement === this && this.type === 'password' && !this.matches(':disabled') && !this.readOnly && this.value.length === n;
+const tookJS = `function(n, t) {
+  return this.isConnected && this.getRootNode().activeElement === this && this.type === t && !this.matches(':disabled') && this.getAttribute('aria-disabled') !== 'true' && !this.readOnly && this.value.length === n;
 }`
 
 // pressed records in the result a press on the page st whose dispatch ended
@@ -1080,6 +1246,21 @@ type nodeCheck struct {
 	Display    string  `json:"display"`
 	Disabled   bool    `json:"disabled"`
 	ReadOnly   bool    `json:"readOnly"`
+	// Text is the element's trimmed text, which only withText reads.
+	Text string `json:"text"`
+}
+
+// withText returns the elements of nodes, with their checks, whose text is
+// exactly text.
+func withText(nodes []*chromedp.Node, checks []nodeCheck, text string) ([]*chromedp.Node, []nodeCheck) {
+	var n []*chromedp.Node
+	var c []nodeCheck
+	for i, check := range checks {
+		if check.Text == text {
+			n, c = append(n, nodes[i]), append(c, check)
+		}
+	}
+	return n, c
 }
 
 // visible reports whether the element has a non-empty box and is rendered.
@@ -1148,12 +1329,13 @@ func inQuad(q dom.Quad, x, y float64) bool {
 
 // inspectJS runs in the isolated world with this bound to a matched element
 // and reads its bounding box, its own computed visibility and display, and
-// whether it is a disabled form control, which :disabled also says of a
-// control inside a disabled fieldset, or a read-only one.
+// whether it is disabled, as a form control (which :disabled also says of a
+// control inside a disabled fieldset) or by aria-disabled="true", or a
+// read-only form control.
 const inspectJS = `function() {
   const r = this.getBoundingClientRect();
   const cs = getComputedStyle(this);
-  return {w: r.width, h: r.height, visibility: cs.visibility, display: cs.display, disabled: this.matches(':disabled'), readOnly: this.readOnly === true};
+  return {w: r.width, h: r.height, visibility: cs.visibility, display: cs.display, disabled: this.matches(':disabled') || this.getAttribute('aria-disabled') === 'true', readOnly: this.readOnly === true, text: (this.innerText || '').trim()};
 }`
 
 // query returns the elements that match sel and, for each, what inspectJS
@@ -1256,7 +1438,8 @@ func (d *Driver) clickPoint(ctx context.Context, node *chromedp.Node) (x, y floa
 // whether the topmost element at (x, y) is the element, one of its
 // descendants, or something else, such as an overlay. An element inside a
 // shadow tree is tested against its own root, where the hit is not
-// retargeted to the shadow host.
+// retargeted to the shadow host. It also reports whether the element is
+// disabled, which the mouse move can have changed.
 const hitTestJS = `function(x, y) {
   const cs = getComputedStyle(this);
   const root = this.getRootNode();
@@ -1264,13 +1447,14 @@ const hitTestJS = `function(x, y) {
   let hit = 'other';
   if (at === this) hit = 'self';
   else if (at && this.contains(at)) hit = 'descendant';
-  return {visibility: cs.visibility, display: cs.display, hit};
+  return {visibility: cs.visibility, display: cs.display, hit, disabled: this.matches(':disabled') || this.getAttribute('aria-disabled') === 'true'};
 }`
 
 type hitResult struct {
 	Visibility string `json:"visibility"`
 	Display    string `json:"display"`
 	Hit        string `json:"hit"`
+	Disabled   bool   `json:"disabled"`
 }
 
 // hitTest runs hitTestJS on the element at (x, y) in the isolated world. No

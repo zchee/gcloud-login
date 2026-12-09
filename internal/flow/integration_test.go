@@ -85,6 +85,13 @@ const (
 	// chooserInert has the account's row, but a click on it does nothing;
 	// the page moves on to the consent page when the test proceeds.
 	chooserInert = "inert"
+	// chooserSliding has the account's row slide into place over 700 ms
+	// after the page loaded, as Google's pages animate their fields in.
+	chooserSliding = "sliding"
+	// chooserCovered has a layer over the whole page for 700 ms after the
+	// page loaded, as Google's pages keep the old view over the new one
+	// while they slide it in.
+	chooserCovered = "covered"
 )
 
 // holdPath is a page the driver does not know. It moves on to the consent
@@ -147,6 +154,8 @@ func newFixture(t *testing.T, afterChooser, chooser string) *fixture {
 			_, _ = fmt.Fprint(w, consentPage(redirectURL))
 		case ConsentPath + "x":
 			_, _ = fmt.Fprint(w, consentPage("/allow-on-wrong-path?state="+itCanary))
+		case LegacyConsentPath:
+			_, _ = fmt.Fprint(w, legacyConsentPage(redirectURL, r.URL.Query().Get("enable")))
 		default:
 			_, _ = fmt.Fprint(w, "<!doctype html><title>unexpected</title>")
 		}
@@ -217,6 +226,12 @@ func chooserPage(kind, next, later string) string {
 	case chooserInert:
 		account = strings.Replace(account, ` onclick="`+goTo(next)+`"`, "", 1)
 		poll = pollScript(later)
+	case chooserCovered:
+		poll = `<div id="cover" style="position:fixed;inset:0;background:rgba(0,0,0,0.01)"></div>` +
+			`<script>addEventListener("load", () => setTimeout(() => document.getElementById("cover").remove(), 700));</script>`
+	case chooserSliding:
+		account = strings.Replace(account, `cursor:pointer"`, `cursor:pointer;animation:slide 700ms linear"`, 1)
+		poll = `<style>@keyframes slide { from { transform: translateY(80px) } to { transform: none } }</style>`
 	}
 	return `<!doctype html><html><head><title>Choose an account</title></head><body>
 <div jsname="mYI4cb"><ul style="list-style:none;padding:0">
@@ -244,6 +259,22 @@ func consentPage(allowTo string) string {
 <div id="submit_deny_access" jsname="uRHG6"><div data-is-touch-wrapper="true"><button ` + btn + ` onclick="` + goTo("/cancel?state="+itCanary) + `">Cancel</button></div></div>
 <div id="submit_approve_access" jsname="uRHG6"><div data-is-touch-wrapper="true"><button ` + btn + ` onclick="` + goTo(allowTo) + `">Allow</button></div></div>
 </div></body></html>`
+}
+
+// legacyConsentPage is the legacy consent page that Google serves after its
+// lite sign-in pages: "Allow" and "Cancel" are buttons that carry the ids
+// themselves. "Allow" starts disabled; enable is the number of milliseconds
+// after which a script enables it, or anything else to leave it disabled.
+func legacyConsentPage(allowTo, enable string) string {
+	page := `<!doctype html><html><head><title>Sign in - Google Accounts</title></head><body>
+<form method="POST" action="/signin/oauth/legacy/approval">
+<button type="button" id="submit_deny_access" style="width:120px;height:40px" onclick="` + goTo("/cancel?state="+itCanary) + `">Cancel</button>
+<button type="button" id="submit_approve_access" disabled style="width:120px;height:40px" onclick="` + goTo(allowTo) + `">Allow</button>
+</form>`
+	if ms, err := strconv.Atoi(enable); err == nil {
+		page += `<script>setTimeout(() => { document.getElementById("submit_approve_access").disabled = false; }, ` + strconv.Itoa(ms) + `);</script>`
+	}
+	return page + `</body></html>`
 }
 
 // connect opens a browser-level DevTools connection to a test Chrome and
@@ -416,7 +447,7 @@ func TestDriverAgainstChrome(t *testing.T) {
 			headless:     true,
 			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
 				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
-				waitLine(t, out, 10*time.Second, "no change after the click; Chrome runs headless, so the tool waits for the page to move on by itself")
+				waitLine(t, out, 10*time.Second, "no change after the click; Chrome runs headless, so the tool waits up to 6s after the click for the page to move on by itself")
 				// Several polls of the driver pass on the consent page.
 				time.Sleep(2 * time.Second)
 				f.releaseRedirect()
@@ -425,6 +456,20 @@ func TestDriverAgainstChrome(t *testing.T) {
 			wantHits:     1,
 			want:         Result{AccountClicked: true, AllowClicked: true, Done: true},
 			wantLines:    []string{"account row: clicked", "allow button: clicked"},
+		},
+		"error: headless, an Allow click after which the page never moves on ends the driver at the pending limit": {
+			afterChooser: ConsentPath,
+			headless:     true,
+			run: func(t *testing.T, f *fixture, out *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				// The redirect target holds the request and is never
+				// released, so the tab stays on the consent page.
+				waitLine(t, out, 10*time.Second, "no change after the click; Chrome runs headless")
+				waitLine(t, out, 15*time.Second, "no change within 6s after the click"+headlessEnd)
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, HandedOver: true},
+			wantLines:    []string{"allow button: clicked"},
 		},
 		"error: headless, the driver returns by itself when it stops on a page it does not know": {
 			afterChooser: ConsentPath + "x",
@@ -480,6 +525,52 @@ func TestDriverAgainstChrome(t *testing.T) {
 			want:         Result{AccountClicked: true, WaitedForHuman: true, HandedOver: true},
 			wantLines:    []string{"chooser again after its click" + headlessEnd},
 		},
+		"success: an Allow button that is disabled at first is clicked once it is enabled": {
+			// The button is enabled after the render wait, so only the
+			// longer wait for an enabled element lets the click through.
+			afterChooser: LegacyConsentPath + "?enable=1500&",
+			run: func(t *testing.T, f *fixture, _ *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
+				f.releaseRedirect()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, LegacyConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, Done: true},
+			wantLines:    []string{"page: consent", "account row: clicked", "allow button: clicked"},
+		},
+		"error: an Allow button that stays disabled is not pressed": {
+			afterChooser: LegacyConsentPath + "?enable=never&",
+			run: func(t *testing.T, _ *fixture, out *lockedBuffer, _ context.Context, _ target.ID, stop func() (Result, time.Duration)) {
+				waitLine(t, out, 30*time.Second, "allow button: not clicking: the element is disabled; finish in the browser")
+				stop()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, LegacyConsentPath},
+			want:         Result{AccountClicked: true, HandedOver: true},
+		},
+		"success: a row that is still sliding into place is clicked once it holds still": {
+			afterChooser: ConsentPath,
+			chooser:      chooserSliding,
+			run: func(t *testing.T, f *fixture, _ *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
+				f.releaseRedirect()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, Done: true},
+			wantLines:    []string{"account row: clicked", "allow button: clicked"},
+		},
+		"success: a row that is covered for a moment is clicked once the cover is gone": {
+			afterChooser: ConsentPath,
+			chooser:      chooserCovered,
+			run: func(t *testing.T, f *fixture, _ *lockedBuffer, _ context.Context, _ target.ID, _ func() (Result, time.Duration)) {
+				waitFor(t, 30*time.Second, "the Allow click to reach the redirect target", func() bool { return f.hits() > 0 })
+				f.releaseRedirect()
+			},
+			wantRequests: []string{"/o/oauth2/auth", ChooserPath, ConsentPath},
+			wantHits:     1,
+			want:         Result{AccountClicked: true, AllowClicked: true, Done: true},
+			wantLines:    []string{"account row: clicked", "allow button: clicked"},
+		},
 		"error: the tab closed by the human ends the driver as a lost tab": {
 			afterChooser: "/v3/signin/challenge/pwd",
 			run: func(t *testing.T, _ *fixture, out *lockedBuffer, bctx context.Context, id target.ID, _ func() (Result, time.Duration)) {
@@ -522,15 +613,17 @@ func TestDriverAgainstChrome(t *testing.T) {
 				printer.Say(format, args...)
 			}
 			d, err := NewDriver(Config{
-				ExpectHost:    hostOf(t, f.pages.URL),
-				RedirectHost:  hostOf(t, f.redirect.URL),
-				Account:       itAccount,
-				Say:           say,
-				Reached:       &reached,
-				Headless:      tt.headless,
-				StuckAfter:    time.Second,
-				NoChangeAfter: time.Second,
-				SettleTimeout: time.Second,
+				ExpectHost:     hostOf(t, f.pages.URL),
+				RedirectHost:   hostOf(t, f.redirect.URL),
+				Account:        itAccount,
+				Say:            say,
+				Reached:        &reached,
+				Headless:       tt.headless,
+				StuckAfter:     time.Second,
+				NoChangeAfter:  time.Second,
+				SettleTimeout:  time.Second,
+				EnableTimeout:  3 * time.Second,
+				PendingTimeout: 6 * time.Second,
 			}, tab)
 			if err != nil {
 				t.Fatalf("NewDriver: %v", err)

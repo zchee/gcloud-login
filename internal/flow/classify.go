@@ -66,6 +66,20 @@ const (
 	AllowSelector = "#submit_approve_access button, button#submit_approve_access"
 	// PasswordSelector matches the password field of the password page.
 	PasswordSelector = `input[type="password"]`
+	// CodePath is the challenge page that asks for a code of the
+	// authenticator app, and CodeSelector matches its field.
+	CodePath     = "/v3/signin/challenge/totp"
+	CodeSelector = `input[name="totpPin"]`
+	// PromptPath is the challenge page that waits for the phone prompt;
+	// its button "Try another way" (AnotherWaySelector with the text
+	// AnotherWayText, in an English UI) leads to SelectionPath, the list of
+	// challenges, where AuthenticatorSelector matches the authenticator app
+	// (challenge type 6).
+	PromptPath            = "/v3/signin/challenge/dp"
+	AnotherWaySelector    = "button"
+	AnotherWayText        = "Try another way"
+	SelectionPath         = "/v3/signin/challenge/selection"
+	AuthenticatorSelector = `div[role="link"][data-action="selectchallenge"][data-challengetype="6"]`
 )
 
 // Classify returns the state of a tab at u. expectHost is the host:port of the
