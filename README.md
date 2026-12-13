@@ -7,7 +7,10 @@ that is already signed in to your Google account, through the Chrome DevTools
 Protocol. When you ask for it with `--password-env`, it also types your
 account password on Google's password page, and with `--otp-command` as well,
 the code of your authenticator app on the 2-Step Verification page that asks
-for it, so that a login can run with nobody at the Mac. The Chrome it starts runs
+for it, so that a login can run with nobody at the Mac. With `--adc` it runs
+`gcloud auth login` and then `gcloud auth application-default login` in the
+same Chrome and does the clicks of both logins (see "Application default
+credentials"). The Chrome it starts runs
 headless, without a window; pass `--headless=false` to see it (see
 "Headless Chrome").
 
@@ -61,8 +64,9 @@ Not automated, by design:
   such a hand-over: after you finish the challenge, it still clicks "Allow".
   In a headless Chrome, no change after a click is not a hand-over either
   (see "Headless Chrome"),
-- `gcloud auth application-default login` and any other gcloud command that
-  you do not pass yourself.
+- any gcloud command other than `auth login --update-adc`, or with `--adc`
+  `auth login` followed by `auth application-default login`, unless you pass
+  it yourself after `--`.
 
 ## Requirements
 
@@ -123,6 +127,7 @@ Flags of `run`:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--account` | output of `gcloud config get-value account` | email address whose row is clicked on the chooser |
+| `--adc` | off | run `gcloud auth login` and then `gcloud auth application-default login`, in the same Chrome and within the one `--timeout` (see "Application default credentials"); it takes no gcloud arguments after `--` and is refused with exit code 2 together with them |
 | `--user-data-dir` | `$HOME/.local/state/gcloud-login-chrome` | profile directory of the dedicated Chrome |
 | `--profile-directory` | not passed | profile inside the directory, such as `Profile 1` |
 | `--port` | `9333` | remote debugging port of the dedicated Chrome; `9222` is refused |
@@ -135,6 +140,50 @@ Flags of `run`:
 | `--otp-command` | not passed | a shell command (run with `/bin/sh -c`, no input, its errors not shown, ended after 30 seconds) that prints a current code of your authenticator app, for example `op read --no-newline 'op://Vault/Item/one-time password?attribute=otp'`, which prints the code and not the secret. When the tab shows Google's authenticator code page (`/v3/signin/challenge/totp`, field `input[name="totpPin"]`), and only after the tool typed the password in this run, the tool runs it once, checks that it printed 6 to 8 digits and nothing else (an optional trailing newline aside), and types the code there with the same checks and the same one Enter as the password (step 6), printing `code: ...` lines; the code itself is never printed. It needs `--password-env`. When Google shows the phone prompt (`/v3/signin/challenge/dp`) instead, the tool, once per page, clicks the button whose text is exactly "Try another way" (so an English UI is needed) and then, on the list of challenges (`/v3/signin/challenge/selection`), `div[role="link"][data-action="selectchallenge"][data-challengetype="6"]`, the authenticator app, with the same click checks; when either click is refused it says so and waits for the prompt on your phone |
 | `--outline-dir` | not passed | write an outline of every page of `accounts.google.com` that the tab shows, once per page, after it finished loading and before the tool acts on it (the tool waits up to 5 seconds for the load). The files go to a new directory `DIR/run-XXXX` that the run creates with mode 0700, as `01-chooser.txt`, `02-human-wait.txt` and so on, each created new with mode 0600 and never through a symbolic link; `DIR` itself is created with mode 0700 if it is missing, and an existing one keeps its mode. Each line names the page's path, a form (method, action path, `flowName`) or a control (tag; `id`, `name`, `type`, `role` and `jsname`, and the values of `data-challengetype`, `data-challengeid` and `data-action`, which name Google's sign-in challenges; the names of its `data-` attributes; whether it is shown; `disabled` when it is disabled), and for each element that announces messages (`aria-live` or `role=alert`), such as the place of Google's error under the password field, a `message` line that says only whether it holds text (`text=yes` or `text=no`). A path or value is written only when it consists of letters, digits and `/_-[].` and holds no run of six or more digits, and stands as `<other>` otherwise. The outline holds no text of the page and no value of a field or of a `data-` attribute, so neither the password nor the account's address gets there, unless a page itself writes it into an `id`, a `name`, a tag or its address, which the outline does record when it looks like an identifier. Capture is best effort: a page that has not finished loading within 5 seconds is acted on without an outline. The tool prints `outline: wrote run-XXXX/<file>` for each. A diagnostic for a page whose form the tool does not know |
 | `--password-env` | not passed; no default name | name of the environment variable that holds your account password; the tool types it once on the password page (see "Typing the password"). It takes the variable's name, never the password itself, and must be a flag of `run` on its own, before gcloud's arguments and before `--`. An argument names the flag when, with every full-width character (U+FF01 to U+FF5E) read as its ASCII counterpart, lower-cased and with every character other than the letters a-z and the digits dropped, it contains `passwordenv`: the comparison ignores case and punctuation, so `--Password-Env`, `--password_env` and the two words joined by any other hyphen, such as U+2010, name it too. Each of these stops the run with exit code 2 before anything is started: any argument of `run` that names the flag and is not taken as this flag, with or without `--password-env` on the command line, that is the flag among gcloud's arguments or after `--`, the flag taken as the value of another flag (`--profile-directory --password-env NAME`, which an empty shell variable written without quotes produces), the flag written with a wrong dash, case or separator, a gcloud argument that merely contains the name, such as `--format=--password-env`, and a value of one of `run`'s own flags that contains it, such as a profile directory or an account; a variable whose own name contains the name in any such spelling, such as `PASSWORD_ENV`, which therefore cannot be used with the flag; the flag given more than once; a name other than letters, digits and `_` (not starting with a digit); a name that the run itself uses (`PATH`, `HOME`, `TMPDIR`, `BROWSER`, `GCLOUD_LOGIN_SOCK`); an unset or empty variable; and a value that is not valid UTF-8. When the system refuses to remove the variable from the tool's environment, the run stops with exit code 1, also before anything is started; this is not expected on macOS, where removing a variable does not fail |
+
+### Application default credentials
+
+`gcloud auth login --update-adc`, the default, writes the credentials of the
+Google Cloud CLI's own OAuth client to the file of the application default
+credentials (ADC). `gcloud auth application-default login` asks for a
+client of its own instead, the one Google's client libraries expect. With
+`--adc` the tool runs both logins, one after the other, in the same Chrome:
+
+```sh
+gcloud-login run --account you@example.com --adc
+```
+
+1. `gcloud auth login`, without `--update-adc`, so that the ADC file is
+   written once, by the second login;
+2. `gcloud auth application-default login`, without the account argument:
+   with one, gcloud keeps credentials it still holds for the account instead
+   of logging in, and puts `login_hint` into the URL, which the check in step
+   3 of "How it works" refuses. The chooser click uses `--account` as in the
+   first login.
+
+Each line of a login starts after `login 1 of 2: gcloud auth login` or
+`login 2 of 2: gcloud auth application-default login`, and each login ends
+with its own summary line. The second login runs only when gcloud ended the
+first one with exit code 0; any other end of the first login (a non-zero
+code, an interrupt, the timeout, a closed or abandoned tab) ends the run with
+that login's code, as without `--adc`. Otherwise the run ends with the second
+login's code. One `--timeout` covers both logins. The Chrome stays between the
+logins; the summary of the first one says `chrome: kept for the next login`,
+followed by what happened to its tab, which is closed under the rule for the
+end of a run: when it reached gcloud, or in a headless Chrome.
+
+The first login's browser is signed in when the second one starts, so Google
+normally goes from the chooser straight to the consent page. The password is
+still typed at most once per run, in the first login whose URL the tool
+accepts, even when Chrome then cannot open a tab for it: a second login
+that Google sends to the password page waits for you, and in a
+headless Chrome it is aborted (see "Headless Chrome").
+
+Each login's URL must be of the OAuth client of its own gcloud command: the
+first login takes only the Google Cloud CLI's client, the second only the
+client of application default credentials, with its own scopes (step 3 of
+"How it works"). To run only the second login, pass it yourself:
+`gcloud-login run --account you@example.com -- auth application-default login`.
 
 ### Headless Chrome
 
@@ -250,7 +299,8 @@ The exit code is gcloud's exit code. An interrupt (Ctrl-C or SIGTERM) gives
 a closed login tab gives 1, with the exceptions described under "When
 something goes wrong"; a profile that another `gcloud-login run` is
 using gives 2, and so does a lock path that is a symbolic link or not a
-regular file. Before it exits the tool prints one summary line, for example:
+regular file. Before it exits the tool prints one summary line (with `--adc`,
+one per login), for example:
 
 ```text
 gcloud-login: account click: yes; password typed: no; allow click: yes; waited for you: yes; handed to you: no; chrome: started and closed
@@ -334,6 +384,9 @@ runs in your login session, where `security` can read the login keychain,
 and a run whose time passed while the Mac slept starts once on wake.
 `examples/launchd` holds a script that reads the password from the keychain
 and a LaunchAgent that runs it at load, at every login and every three hours.
+The script passes `--adc`, so that each run renews the application default
+credentials too (see "Application default credentials"); drop the flag for
+the CLI's login alone.
 
 Before you do this, know what it means: the password (in the keychain) and
 the secret of the authenticator app (in the file the OTP command reads, such
@@ -436,7 +489,8 @@ Notes:
    that `lsof`, run as you, can list: a process of another local account
    that listens on the loopback address is not visible to them.
 2. It starts gcloud with `BROWSER` set to `"<this program>" open %s` and the
-   path of a private unix socket in `GCLOUD_LOGIN_SOCK`.
+   path of a private unix socket in `GCLOUD_LOGIN_SOCK`. With `--adc` each
+   of the two gcloud commands gets a socket of its own.
 3. gcloud's Python runs `gcloud-login open <url>`, which checks the URL and
    passes it over the socket (mode 0600, in a directory with mode 0700). `run`
    checks it again and acknowledges it before it does anything with it; if
@@ -445,17 +499,28 @@ Notes:
    next browser it knows, which on macOS is the system default browser. Your
    own `BROWSER` setting is not used then: it applies only when gcloud runs
    without the tool's override. Only
-   `https://accounts.google.com/o/oauth2/auth` is accepted, with gcloud's own
-   `client_id`, `response_type=code`, a `redirect_uri` of
+   `https://accounts.google.com/o/oauth2/auth` is accepted, with one of
+   gcloud's two `client_id`s (the Google Cloud CLI's,
+   `32555940559.apps.googleusercontent.com`, or the one of
+   `gcloud auth application-default login`,
+   `764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com`),
+   `response_type=code`, a `redirect_uri` of
    `http://localhost:<8085-8185>/`, and no parameter other than
    `response_type`, `client_id`, `redirect_uri`, `scope`, `state`,
    `access_type` (only `offline`), `code_challenge` and
    `code_challenge_method` (only `S256`), each at most once. `scope` must
    contain `https://www.googleapis.com/auth/cloud-platform` and nothing outside
-   the scopes of `gcloud auth login`: `openid`, `userinfo.email`,
-   `cloud-platform`, `appengine.admin`, `sqlservice.login`, `compute` and
-   `accounts.reauth` (all under `https://www.googleapis.com/auth/` except
-   `openid`). Any other parameter, such as `prompt`, `login_hint`,
+   the scopes gcloud asks for with that client: for the CLI's client, those of
+   `gcloud auth login`, `openid`, `userinfo.email`, `cloud-platform`,
+   `appengine.admin`, `sqlservice.login`, `compute` and `accounts.reauth`;
+   for the other one, the default scopes of
+   `gcloud auth application-default login`, `openid`, `userinfo.email`,
+   `cloud-platform` and `sqlservice.login` (all under
+   `https://www.googleapis.com/auth/` except `openid`). For the gcloud
+   commands that the tool runs on its own, the default one and the two of
+   `--adc`, `run` also refuses a URL whose client is not the one that command
+   asks for; for arguments you pass after `--`, either client passes. Any
+   other parameter, such as `prompt`, `login_hint`,
    `token_usage` or `include_granted_scopes`, makes the tool refuse the URL,
    and gcloud's Python then tries the system default browser. `login_hint` is
    added only by the
@@ -464,13 +529,15 @@ Notes:
    URL is refused.
 
    So `gcloud auth login --enable-gdrive-access`, which adds the Google Drive
-   scope, is refused by the check, and gcloud's Python then tries the system
-   default browser.
+   scope, is refused by the check, and so are
+   `gcloud auth application-default login --scopes` with a scope outside its
+   defaults and `--client-id-file`, which brings a client of your own;
+   gcloud's Python then tries the system default browser.
 4. `run` opens the URL in a new tab of the dedicated Chrome and reads the tab's
    URL four times a second. It clicks the account row on
    `/v3/signin/accountchooser` and "Allow" on `/signin/oauth/v3/consent` (or,
    after the lite sign-in pages, `/signin/oauth/legacy/consent`), each
-   at most once per run, and, only with `--password-env`, types on
+   at most once per login, and, only with `--password-env`, types on
    `/v3/signin/challenge/pwd` as step 6 describes; nothing anywhere else.
 5. A click goes through a fixed sequence: the page must finish loading
    (`document.readyState` is `complete` in a document at the page's address)
@@ -656,6 +723,8 @@ on:
 | `the login needs you in the browser, but Chrome runs headless; login aborted: rerun with --headless=false` | the tool handed the tab over, or could not attach to it, in a headless Chrome; gcloud was stopped and the tool exits 1 | run again with `--headless=false` and finish the login in the window |
 | `waiting for you: sign-in challenge; Chrome runs headless, ...` | a 2-Step Verification page in a headless Chrome | approve the prompt on your phone; for a challenge that needs typing, press Ctrl-C and run again with `--headless=false`, or, for the authenticator app, with `--otp-command` |
 | `--keep-chrome needs --headless=false: ...` | `--keep-chrome` without `--headless=false`; exit 2, nothing was started | add `--headless=false`, or drop `--keep-chrome` |
+| `--adc runs gcloud auth login and gcloud auth application-default login itself and takes no gcloud arguments` | `--adc` with gcloud arguments after `--`; exit 2, nothing was started | drop the arguments, or drop `--adc` and pass the one command after `--` |
+| `refused the URL from gcloud: its client_id is not the one this gcloud command asks for; gcloud falls back to the default browser` | a gcloud command that the tool runs on its own (the default one or one of `--adc`) handed over a URL of the other one of gcloud's two OAuth clients than that command asks for. gcloud 595 does not do that: each command builds its URL with its own client, and a CLI login with the other client's id still asks for scopes the other client does not get, which the check refuses first. The line is a second line of defence against a gcloud that builds its URLs otherwise, such as another release or a wrapper given as `--gcloud`; the tool did not open the URL, and gcloud tries the system default browser | finish the login there, and check what `--gcloud` runs |
 
 A click the tool refuses on the chooser or the consent page prints why and
 hands the tab to you:
@@ -830,8 +899,9 @@ with `--headless=false` to type it.
   with `--password-env`, on the password field of
   `accounts.google.com/v3/signin/challenge/pwd`), and
   only after it opened that tab with a URL that passed the check in step 3:
-  gcloud's own `client_id` and a `redirect_uri` on `localhost` with a port
-  in 8085-8185. It recognises the chooser and the consent page by host and
+  one of gcloud's two `client_id`s with no scope beyond the ones gcloud asks
+  for with it, and a `redirect_uri` on `localhost` with a port in 8085-8185.
+  It recognises the chooser and the consent page by host and
   path alone and does not compare their query or content with gcloud's
   client or request. So when the tab is taken to another OAuth request
   before a click, for example by a URL typed into it or by an extension,

@@ -26,7 +26,11 @@ export PATH
 # from its environment before it starts anything. A failed read stops here.
 password="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$ACCOUNT" -w)"
 
+# --adc runs gcloud auth application-default login after gcloud auth login,
+# in the same Chrome, so that the application default credentials are renewed
+# with their own OAuth client; the password is typed in the first login only.
 GCLOUD_LOGIN_PASSWORD="$password" gcloud-login run \
 	--account "$ACCOUNT" \
 	--password-env GCLOUD_LOGIN_PASSWORD \
-	--otp-command "$OTP_COMMAND"
+	--otp-command "$OTP_COMMAND" \
+	--adc
