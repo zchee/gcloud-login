@@ -1,6 +1,7 @@
 package authurl
 
 import (
+	"cmp"
 	"errors"
 	"net/url"
 	"strings"
@@ -23,6 +24,26 @@ const realisticQuery = "response_type=code" +
 	"&code_challenge_method=S256"
 
 const realistic = "https://accounts.google.com/o/oauth2/auth?" + realisticQuery
+
+// realisticADC is an authorization URL as `gcloud auth application-default
+// login` builds it, with its default scopes and canaries in place of the
+// state and the PKCE challenge. Only client_id and scope differ from
+// realistic.
+const realisticADC = "https://accounts.google.com/o/oauth2/auth?response_type=code" +
+	"&client_id=764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com" +
+	"&redirect_uri=http%3A%2F%2Flocalhost%3A8086%2F" +
+	"&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fsqlservice.login" +
+	"&state=" + canary + "state" +
+	"&access_type=offline" +
+	"&code_challenge=" + canary + "challenge" +
+	"&code_challenge_method=S256"
+
+// adcWithScope returns realisticADC with its scope replaced by scopes.
+func adcWithScope(scopes ...string) string {
+	before, rest, _ := strings.Cut(realisticADC, "&scope=")
+	_, after, _ := strings.Cut(rest, "&")
+	return before + "&scope=" + scopeParam(scopes...) + "&" + after
+}
 
 // scopeParam returns scopes joined by single spaces and query-encoded.
 func scopeParam(scopes ...string) string {
@@ -58,10 +79,46 @@ func TestParse(t *testing.T) {
 		raw          string
 		wantErr      error
 		wantRedirect string
+		// wantClient is the client_id the URL reports; empty means ClientID.
+		wantClient string
 	}{
 		"success: realistic gcloud URL": {
 			raw:          realistic,
 			wantRedirect: "localhost:8085",
+		},
+		"success: realistic application-default URL": {
+			raw:          realisticADC,
+			wantRedirect: "localhost:8086",
+			wantClient:   ADCClientID,
+		},
+		"success: application-default URL narrowed to cloud-platform by --scopes": {
+			raw:          adcWithScope("openid", CloudPlatformScope),
+			wantRedirect: "localhost:8086",
+			wantClient:   ADCClientID,
+		},
+		"error: application-default URL with compute, which gcloud asks for only with its own client": {
+			raw:     adcWithScope("openid", CloudPlatformScope, "https://www.googleapis.com/auth/compute"),
+			wantErr: ErrScope,
+		},
+		"error: application-default URL with appengine.admin": {
+			raw:     adcWithScope(CloudPlatformScope, "https://www.googleapis.com/auth/appengine.admin"),
+			wantErr: ErrScope,
+		},
+		"error: application-default URL with accounts.reauth": {
+			raw:     adcWithScope(CloudPlatformScope, "https://www.googleapis.com/auth/accounts.reauth"),
+			wantErr: ErrScope,
+		},
+		"error: application-default URL with the Google Drive scope": {
+			raw:     adcWithScope(CloudPlatformScope, "https://www.googleapis.com/auth/drive"),
+			wantErr: ErrScope,
+		},
+		"error: application-default URL without cloud-platform": {
+			raw:     adcWithScope("openid", "https://www.googleapis.com/auth/userinfo.email"),
+			wantErr: ErrScope,
+		},
+		"error: both client_ids": {
+			raw:     realistic + "&client_id=" + ADCClientID,
+			wantErr: ErrClientID,
 		},
 		"success: lowest redirect port": {
 			raw:          withParam(t, "redirect_uri", redirect("http://localhost:8085/")),
@@ -305,6 +362,9 @@ func TestParse(t *testing.T) {
 			if diff := gocmp.Diff(tt.wantRedirect, got.RedirectHost()); diff != "" {
 				t.Errorf("RedirectHost() mismatch (-want +got):\n%s", diff)
 			}
+			if diff := gocmp.Diff(cmp.Or(tt.wantClient, ClientID), got.ClientID()); diff != "" {
+				t.Errorf("ClientID() mismatch (-want +got):\n%s", diff)
+			}
 			if diff := gocmp.Diff(tt.raw, got.String()); diff != "" {
 				t.Errorf("String() does not give back the accepted URL (-want +got):\n%s", diff)
 			}
@@ -324,6 +384,10 @@ func TestWithLoginHint(t *testing.T) {
 		"success: an account with a plus sign is encoded": {
 			raw:     realistic,
 			account: "someone+tag@example.com",
+		},
+		"success: adds login_hint to an application-default URL": {
+			raw:     realisticADC,
+			account: "someone@example.com",
 		},
 	}
 	for name, tt := range tests {
@@ -359,6 +423,9 @@ func TestWithLoginHint(t *testing.T) {
 			}
 			if diff := gocmp.Diff(a.RedirectHost(), got.RedirectHost()); diff != "" {
 				t.Errorf("RedirectHost changed (-want +got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(a.ClientID(), got.ClientID()); diff != "" {
+				t.Errorf("ClientID changed (-want +got):\n%s", diff)
 			}
 			if a.String() != tt.raw {
 				t.Errorf("WithLoginHint modified the receiver: %q", a.String())

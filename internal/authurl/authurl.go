@@ -1,11 +1,12 @@
-// Package authurl accepts only the OAuth authorization URL that
-// `gcloud auth login` opens, and reduces any URL to a form that is safe to
-// print.
+// Package authurl accepts only the OAuth authorization URLs that
+// `gcloud auth login` and `gcloud auth application-default login` open, and
+// reduces any URL to a form that is safe to print.
 //
 // The program clicks "Allow" on Google's consent page. The guard checks the
-// URL that the tab is opened with: that it asks for gcloud's own OAuth client
-// and names gcloud's loopback listener as the place the authorization code
-// goes back to. It does not check the pages that follow in the tab; what the
+// URL that the tab is opened with: that it asks for one of gcloud's two OAuth
+// clients, with no scope beyond the ones gcloud itself asks for with that
+// client, and names gcloud's loopback listener as the place the authorization
+// code goes back to. It does not check the pages that follow in the tab; what the
 // driver does on them is decided by its own page classification.
 package authurl
 
@@ -24,8 +25,13 @@ const (
 	Host = "accounts.google.com"
 	// AuthPath is the only path an authorization URL may have.
 	AuthPath = "/o/oauth2/auth"
-	// ClientID is the OAuth client of the Google Cloud CLI.
+	// ClientID is the OAuth client of the Google Cloud CLI, which
+	// `gcloud auth login` asks for.
 	ClientID = "32555940559.apps.googleusercontent.com"
+	// ADCClientID is the OAuth client that
+	// `gcloud auth application-default login` asks for, so that the
+	// application default credentials are not the CLI's own.
+	ADCClientID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
 	// MinRedirectPort and MaxRedirectPort bound the port of gcloud's
 	// loopback listener, which gcloud picks from this range.
 	MinRedirectPort = 8085
@@ -51,17 +57,30 @@ var allowedParams = map[string]bool{
 	"code_challenge_method": true,
 }
 
-// allowedScopes are the scopes of `gcloud auth login` with and without
-// --update-adc. A scope outside this set, such as Google Drive's, would be
-// granted by the "Allow" click without the user having read it.
-var allowedScopes = map[string]bool{
-	"openid": true,
-	"https://www.googleapis.com/auth/userinfo.email": true,
-	CloudPlatformScope: true,
-	"https://www.googleapis.com/auth/appengine.admin":  true,
-	"https://www.googleapis.com/auth/sqlservice.login": true,
-	"https://www.googleapis.com/auth/compute":          true,
-	"https://www.googleapis.com/auth/accounts.reauth":  true,
+// clientScopes maps each client the guard accepts to the scopes gcloud asks
+// for with it. A scope outside the set of the URL's client, such as Google
+// Drive's, would be granted by the "Allow" click without the user having read
+// it.
+var clientScopes = map[string]map[string]bool{
+	// The scopes of `gcloud auth login`, with and without --update-adc.
+	ClientID: {
+		"openid": true,
+		"https://www.googleapis.com/auth/userinfo.email": true,
+		CloudPlatformScope: true,
+		"https://www.googleapis.com/auth/appengine.admin":  true,
+		"https://www.googleapis.com/auth/sqlservice.login": true,
+		"https://www.googleapis.com/auth/compute":          true,
+		"https://www.googleapis.com/auth/accounts.reauth":  true,
+	},
+	// The default scopes of `gcloud auth application-default login`, which
+	// --scopes can narrow down to cloud-platform, as gcloud itself does for a
+	// login that impersonates a service account.
+	ADCClientID: {
+		"openid": true,
+		"https://www.googleapis.com/auth/userinfo.email": true,
+		CloudPlatformScope: true,
+		"https://www.googleapis.com/auth/sqlservice.login": true,
+	},
 }
 
 // Reasons for which Parse refuses a URL. Their texts hold no part of the URL.
@@ -72,7 +91,7 @@ var (
 	ErrHost             = errors.New("the host is not accounts.google.com")
 	ErrPath             = errors.New("the path is not the authorization endpoint")
 	ErrFragment         = errors.New("the URL has a fragment")
-	ErrClientID         = errors.New("client_id is not the one of the Google Cloud CLI")
+	ErrClientID         = errors.New("client_id is neither the one of the Google Cloud CLI nor the one of its application default credentials")
 	ErrResponseType     = errors.New("response_type is not code")
 	ErrRedirectMissing  = errors.New("redirect_uri is missing or repeated")
 	ErrRedirectScheme   = errors.New("redirect_uri is not http")
@@ -82,7 +101,7 @@ var (
 	ErrRedirectPath     = errors.New("redirect_uri path is not the root")
 	ErrRedirectQuery    = errors.New("redirect_uri has a query or a fragment")
 	ErrParam            = errors.New("the URL carries a parameter gcloud does not send, or one parameter twice")
-	ErrScope            = errors.New("scope is missing, repeated, lacks cloud-platform or asks for a scope gcloud does not use")
+	ErrScope            = errors.New("scope is missing, repeated, lacks cloud-platform or asks for a scope gcloud does not use with that client_id")
 	ErrAccessType       = errors.New("access_type is not offline")
 	ErrChallengeMethod  = errors.New("code_challenge_method is not S256")
 )
@@ -91,16 +110,17 @@ var (
 type URL struct {
 	u            *url.URL
 	redirectHost string
+	clientID     string
 }
 
 // Parse returns raw as a URL when it is a gcloud authorization URL:
 // scheme https, host exactly accounts.google.com, no user information, path
 // /o/oauth2/auth, no fragment, no query parameter other than those gcloud
 // sends and none of them twice, exactly one each of client_id equal to
-// ClientID, response_type equal to code, redirect_uri equal to
+// ClientID or ADCClientID, response_type equal to code, redirect_uri equal to
 // http://localhost:<port>/ with the port in 8085-8185, and scope: a
-// space-separated subset of gcloud's own scopes that holds
-// CloudPlatformScope. access_type, when present, must be offline and
+// space-separated subset of the scopes gcloud asks for with that client that
+// holds CloudPlatformScope. access_type, when present, must be offline and
 // code_challenge_method S256. Otherwise it returns one of the Err values of
 // this package, possibly wrapped with the Go type of a parser error, and never
 // with the text of raw.
@@ -133,9 +153,11 @@ func Parse(raw string) (*URL, error) {
 			return nil, ErrParam
 		}
 	}
-	if !single(q, "client_id", ClientID) {
+	clientIDs := q["client_id"]
+	if len(clientIDs) != 1 || clientScopes[clientIDs[0]] == nil {
 		return nil, ErrClientID
 	}
+	clientID := clientIDs[0]
 	if !single(q, "response_type", "code") {
 		return nil, ErrResponseType
 	}
@@ -147,7 +169,7 @@ func Parse(raw string) (*URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	if scopes := q["scope"]; len(scopes) != 1 || !validScope(scopes[0]) {
+	if scopes := q["scope"]; len(scopes) != 1 || !validScope(clientScopes[clientID], scopes[0]) {
 		return nil, ErrScope
 	}
 	if v, ok := q["access_type"]; ok && !single(q, "access_type", "offline") {
@@ -167,15 +189,15 @@ func Parse(raw string) (*URL, error) {
 			return nil, ErrParam
 		}
 	}
-	return &URL{u: u, redirectHost: host}, nil
+	return &URL{u: u, redirectHost: host, clientID: clientID}, nil
 }
 
-// validScope reports whether scope is a list of allowed scopes separated by
+// validScope reports whether scope is a list of scopes in allowed separated by
 // single spaces that holds CloudPlatformScope.
-func validScope(scope string) bool {
+func validScope(allowed map[string]bool, scope string) bool {
 	cloud := false
 	for s := range strings.SplitSeq(scope, " ") {
-		if !allowedScopes[s] {
+		if !allowed[s] {
 			return false
 		}
 		cloud = cloud || s == CloudPlatformScope
@@ -232,6 +254,11 @@ func (a *URL) RedirectHost() string {
 	return a.redirectHost
 }
 
+// ClientID returns the client_id of the URL: ClientID or ADCClientID.
+func (a *URL) ClientID() string {
+	return a.clientID
+}
+
 // Redacted returns Redact of the URL.
 func (a *URL) Redacted() string {
 	return Redact(a.u)
@@ -248,7 +275,7 @@ func (a *URL) WithLoginHint(account string) *URL {
 		u.RawQuery += "&"
 	}
 	u.RawQuery += "login_hint=" + url.QueryEscape(account)
-	return &URL{u: &u, redirectHost: a.redirectHost}
+	return &URL{u: &u, redirectHost: a.redirectHost, clientID: a.clientID}
 }
 
 // Redact returns the part of u that may be printed: the host and the escaped
