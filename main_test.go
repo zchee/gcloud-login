@@ -54,7 +54,14 @@ const (
 	fakeGo = "GCLOUD_LOGIN_TEST_GO"
 	// fakeStopPID is the process id that the stand-in stops with SIGSTOP.
 	fakeStopPID = "GCLOUD_LOGIN_TEST_STOP_PID"
-	canary      = "CANARYm41n"
+	// fakeArgsLog names a file to which each stand-in gcloud appends its
+	// arguments as one line.
+	fakeArgsLog = "GCLOUD_LOGIN_TEST_ARGS_LOG"
+	// adcSuffix, appended to the name of a variable above, names the value
+	// that the stand-in reads in place of it when it runs as
+	// `gcloud auth application-default login`.
+	adcSuffix = "_ADC"
+	canary    = "CANARYm41n"
 )
 
 func TestMain(m *testing.M) {
@@ -84,10 +91,30 @@ func fakeGcloud(args []string) int {
 		return 0
 	}
 	recordChild("gcloud", args)
+	// The command of an application-default login reads the variables with
+	// adcSuffix first, so that the two gcloud commands of a run with --adc
+	// can hand over different URLs and exit at different times.
+	adc := slices.Contains(args, "application-default")
+	getenv := func(name string) string {
+		if v, ok := os.LookupEnv(name + adcSuffix); adc && ok {
+			return v
+		}
+		return os.Getenv(name)
+	}
+	if argsLog := os.Getenv(fakeArgsLog); argsLog != "" {
+		f, err := os.OpenFile(argsLog, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return 99
+		}
+		_, err = fmt.Fprintln(f, strings.Join(args, " "))
+		if cerr := f.Close(); err != nil || cerr != nil {
+			return 99
+		}
+	}
 	browser, hasBrowser := os.LookupEnv("BROWSER")
 	sock, hasSock := os.LookupEnv(handoff.EnvSocket)
 	var report string
-	switch os.Getenv(fakeMode) {
+	switch getenv(fakeMode) {
 	case "sleep":
 		// Stands for a gcloud that waits on its loopback listener.
 		time.Sleep(time.Minute)
@@ -112,9 +139,9 @@ func fakeGcloud(args []string) int {
 		// Stands for gcloud that handed its URL over and waits on its
 		// loopback listener.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := handoff.Send(ctx, sock, os.Getenv(fakeURL))
+		err := handoff.Send(ctx, sock, getenv(fakeURL))
 		cancel()
-		if err := os.WriteFile(os.Getenv(fakeReport), fmt.Appendf(nil, "sent=%t\n", err == nil), 0o600); err != nil {
+		if err := os.WriteFile(getenv(fakeReport), fmt.Appendf(nil, "sent=%t\n", err == nil), 0o600); err != nil {
 			return 99
 		}
 		time.Sleep(time.Minute)
@@ -125,7 +152,7 @@ func fakeGcloud(args []string) int {
 		term := make(chan os.Signal, 1)
 		signal.Notify(term, syscall.SIGTERM)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := handoff.Send(ctx, sock, os.Getenv(fakeURL))
+		err := handoff.Send(ctx, sock, getenv(fakeURL))
 		cancel()
 		select {
 		case <-term:
@@ -136,17 +163,17 @@ func fakeGcloud(args []string) int {
 		// Stands for gcloud that handed its URL over and exits by itself once
 		// the test lets it, as after it received the authorization code.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := handoff.Send(ctx, sock, os.Getenv(fakeURL))
+		err := handoff.Send(ctx, sock, getenv(fakeURL))
 		cancel()
-		if err := os.WriteFile(os.Getenv(fakeReport), fmt.Appendf(nil, "sent=%t\n", err == nil), 0o600); err != nil {
+		if err := os.WriteFile(getenv(fakeReport), fmt.Appendf(nil, "sent=%t\n", err == nil), 0o600); err != nil {
 			return 99
 		}
 		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if _, err := os.Stat(os.Getenv(fakeGo)); err == nil {
+			if _, err := os.Stat(getenv(fakeGo)); err == nil {
 				break
 			}
 		}
-		code, _ := strconv.Atoi(os.Getenv(fakeExit))
+		code, _ := strconv.Atoi(getenv(fakeExit))
 		return code
 	case "stop-browser-send-url":
 		// Stands for gcloud that hands its URL over to a run whose Chrome
@@ -155,24 +182,34 @@ func fakeGcloud(args []string) int {
 			_ = syscall.Kill(pid, syscall.SIGSTOP)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := handoff.Send(ctx, sock, os.Getenv(fakeURL))
+		err := handoff.Send(ctx, sock, getenv(fakeURL))
 		cancel()
 		time.Sleep(time.Second)
 		report = fmt.Sprintf("sent=%t\n", err == nil)
 	case "browser-open":
 		// Stands for gcloud's Python, which runs the BROWSER command with the
 		// URL, and then waits on its loopback listener until the test lets it
-		// exit, as after it received the authorization code.
-		report = fmt.Sprintf("opened=%t\n", runBrowser(browser, os.Getenv(fakeURL)) == nil)
-		if err := os.WriteFile(os.Getenv(fakeReport), []byte(report), 0o600); err != nil {
+		// exit, as after it received the authorization code. A SIGTERM from
+		// the run is held until the report is written, so that a run that
+		// stops gcloud while the open side is still exiting finds the report
+		// all the same; the stand-in then exits at once.
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		report = fmt.Sprintf("opened=%t\n", runBrowser(browser, getenv(fakeURL)) == nil)
+		if err := os.WriteFile(getenv(fakeReport), []byte(report), 0o600); err != nil {
 			return 99
 		}
 		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if _, err := os.Stat(os.Getenv(fakeGo)); err == nil {
+			select {
+			case <-term:
+				return 128 + int(syscall.SIGTERM)
+			default:
+			}
+			if _, err := os.Stat(getenv(fakeGo)); err == nil {
 				break
 			}
 		}
-		code, _ := strconv.Atoi(os.Getenv(fakeExit))
+		code, _ := strconv.Atoi(getenv(fakeExit))
 		return code
 	case "sigint-ignore":
 		// Stands for a gcloud that does not end on SIGINT.
@@ -194,10 +231,10 @@ func fakeGcloud(args []string) int {
 	default:
 		report = fmt.Sprintf("args=%s\nbrowser=%t:%s\nsock=%t\n", strings.Join(args, " "), hasBrowser, browser, hasSock)
 	}
-	if err := os.WriteFile(os.Getenv(fakeReport), []byte(report), 0o600); err != nil {
+	if err := os.WriteFile(getenv(fakeReport), []byte(report), 0o600); err != nil {
 		return 99
 	}
-	code, _ := strconv.Atoi(os.Getenv(fakeExit))
+	code, _ := strconv.Atoi(getenv(fakeExit))
 	return code
 }
 
@@ -349,6 +386,7 @@ func TestUsageErrors(t *testing.T) {
 		"error: non-positive duration":                  {args: []string{"run", "--timeout", "0s"}},
 		"error: --password-env without a name":          {args: []string{"run", "--password-env"}},
 		"error: --keep-chrome without --headless=false": {args: []string{"run", "--keep-chrome"}},
+		"error: --adc with gcloud arguments":            {args: []string{"run", "--adc", "--", "auth", "login", canary}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

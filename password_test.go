@@ -624,6 +624,23 @@ type passwordSite struct {
 	// received.
 	withCode bool
 	codes    []string
+	// signedIn is set once the regular password page was submitted: as on
+	// Google's pages, a later login of the same browser goes from the
+	// chooser straight to the consent page.
+	signedIn bool
+	// passwordAlways makes the chooser lead to the password page on every
+	// login, as for a browser that Google asks to sign in again.
+	passwordAlways bool
+}
+
+// afterChooser returns the path the regular chooser leads to.
+func (s *passwordSite) afterChooser() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.signedIn && !s.passwordAlways {
+		return flow.ConsentPath
+	}
+	return flow.PasswordPath
 }
 
 func newPasswordSite(t *testing.T, port int) *passwordSite {
@@ -666,7 +683,7 @@ func newPasswordSiteOf(t *testing.T, port int, lite bool) *passwordSite {
 		case flow.ChooserPath:
 			_, _ = fmt.Fprint(w, `<!doctype html><title>Choose an account</title><ul style="list-style:none;padding:0"><li>`+
 				`<div role="link" tabindex="0" data-identifier="someone@example.com" style="display:block;width:492px;height:52px" `+
-				`onclick="location.href='`+flow.PasswordPath+`?state=`+canary+`'">someone</div></li></ul>`)
+				`onclick="location.href='`+s.afterChooser()+`?state=`+canary+`'">someone</div></li></ul>`)
 		case flow.PasswordPath:
 			// Each report is a synchronous request inside the event's handler,
 			// so it is recorded before the driver's call that caused it returns.
@@ -688,6 +705,7 @@ addEventListener('input', e => rep('input ' + e.inputType), true);
 			form, err := url.ParseQuery(string(body))
 			s.mu.Lock()
 			s.submits = append(s.submits, err == nil && form.Get("Passwd") == secretCanary)
+			s.signedIn = true
 			s.mu.Unlock()
 			next := flow.ConsentPath
 			if s.withCode {
@@ -1392,8 +1410,8 @@ func TestRunEnv(t *testing.T) {
 		"main.go runCmd exec.LookPath":                  {"PATH"},
 		"main.go takePassword os.Getenv":                nil, // the variable --password-env names
 		"main.go takePassword os.Unsetenv":              nil, // the same
-		"main.go execute Env":                           {browserEnv, handoff.EnvSocket},
-		"main.go prepare os.Environ":                    {browserEnv, handoff.EnvSocket},
+		"main.go login Env":                             {browserEnv, handoff.EnvSocket},
+		"main.go listen os.Environ":                     {browserEnv, handoff.EnvSocket},
 		"internal/handoff/handoff.go Listen os.TempDir": {"TMPDIR"},
 	}
 	calls := map[string]bool{

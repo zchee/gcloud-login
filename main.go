@@ -1,7 +1,9 @@
 // Command gcloud-login runs `gcloud auth login --update-adc` and clicks the
 // account row and the consent "Allow" button for the user in a dedicated
-// Chrome, over the Chrome DevTools Protocol. A Chrome that the program starts
-// runs headless unless --headless=false is given. 2-Step Verification pages are
+// Chrome, over the Chrome DevTools Protocol. With --adc it runs
+// `gcloud auth login` and then `gcloud auth application-default login` in
+// the same Chrome, and clicks through both logins. A Chrome that the program
+// starts runs headless unless --headless=false is given. 2-Step Verification pages are
 // left to the user, and so is the password page unless --password-env names an
 // environment variable that holds the password; with --otp-command as well,
 // the program also types the code of the authenticator app.
@@ -59,6 +61,7 @@ const usageText = `usage:
 
 flags of run:
   --account EMAIL            account to click on the chooser (default: gcloud config get-value account)
+  --adc                      run gcloud auth login, then gcloud auth application-default login, in the same Chrome (takes no gcloud args after --; default: off)
   --user-data-dir DIR        profile directory of the dedicated Chrome (default: $HOME/.local/state/gcloud-login-chrome)
   --profile-directory NAME   Chrome profile inside DIR, such as "Profile 1" (default: not passed)
   --port N                   remote debugging port of the dedicated Chrome (default: 9333; 9222 is refused)
@@ -102,6 +105,42 @@ const (
 )
 
 var defaultGcloudArgs = []string{"auth", "login", "--update-adc"}
+
+// login is one gcloud command of a run.
+type login struct {
+	args []string
+	// clientID is the OAuth client whose authorization URL the command opens,
+	// as authurl reports it; empty when the URL may be of either client the
+	// guard accepts, as for gcloud arguments the user passed.
+	clientID string
+	// name names the command in the run's lines when the run has more than
+	// one login. It never holds an argument the user passed.
+	name string
+}
+
+// adcLogins are the logins of a run with --adc. The CLI's own login goes
+// first and without --update-adc, so that the file of the application default
+// credentials is written once, by the second login, with the client that
+// `gcloud auth application-default login` asks for. The second command takes
+// no account argument: with one, gcloud keeps credentials it still holds for
+// the account instead of logging in, and puts login_hint into the URL, which
+// the guard refuses.
+var adcLogins = []login{
+	{args: []string{"auth", "login"}, clientID: authurl.ClientID, name: "gcloud auth login"},
+	{args: []string{"auth", "application-default", "login"}, clientID: authurl.ADCClientID, name: "gcloud auth application-default login"},
+}
+
+// logins returns the gcloud commands the run executes, in order.
+func (c runConfig) logins() []login {
+	if c.adc {
+		return adcLogins
+	}
+	l := login{args: c.gcloudArgs}
+	if slices.Equal(c.gcloudArgs, defaultGcloudArgs) {
+		l.clientID = authurl.ClientID
+	}
+	return []login{l}
+}
 
 func main() {
 	// net/http's transport and chromedp's default logger write through the
@@ -172,6 +211,8 @@ type runConfig struct {
 	timeout     time.Duration
 	loginHint   bool
 	keepChrome  bool
+	// adc runs adcLogins in place of gcloudArgs.
+	adc bool
 	// headless starts Chrome without a window; it does not change a Chrome
 	// that already runs.
 	headless bool
@@ -301,6 +342,7 @@ func parseRun(args []string) (runConfig, error) {
 	fs.DurationVar(&cfg.timeout, "timeout", 15*time.Minute, "")
 	fs.BoolVar(&cfg.loginHint, "login-hint", false, "")
 	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
+	fs.BoolVar(&cfg.adc, "adc", false, "")
 	fs.BoolVar(&cfg.headless, "headless", true, "")
 	fs.StringVar(&cfg.outlineDir, "outline-dir", "", "")
 	fs.StringVar(&cfg.otpCommand, "otp-command", "", "")
@@ -320,6 +362,11 @@ func parseRun(args []string) (runConfig, error) {
 		return cfg, err
 	}
 	cfg.gcloudArgs = fs.Args()
+	if cfg.adc && len(cfg.gcloudArgs) > 0 {
+		// The two commands of --adc are fixed: each one's URL is checked
+		// against the client that command asks for.
+		return cfg, errors.New("--adc runs gcloud auth login and gcloud auth application-default login itself and takes no gcloud arguments")
+	}
 	if len(cfg.gcloudArgs) == 0 {
 		cfg.gcloudArgs = defaultGcloudArgs
 	}
@@ -342,19 +389,24 @@ func parseRun(args []string) (runConfig, error) {
 	return cfg, nil
 }
 
-// run is the state of one `gcloud-login run`.
+// run is the state of one `gcloud-login run`. The fields from tabID to lost,
+// except password, describe the current login; nextLogin clears them before
+// the next one.
 type run struct {
 	cfg     runConfig
 	p       *diag.Printer
 	browser *chrome.Browser
-	tabID   target.ID
+	// browserValue is the BROWSER value that makes gcloud run this program's
+	// open side; prepare sets it before it finds Chrome.
+	browserValue string
+	tabID        target.ID
 	// tabUnknown is true when the tab creation got no answer, so a tab may
 	// exist although tabID is empty.
 	tabUnknown bool
 	tab        *flow.Tab
 	result     flow.Result
 	// password is held from the start of the run until openTab hands it to
-	// the driver.
+	// the driver of the first login tab; a later login gets none.
 	password string
 	// tabLost is true when the run was aborted because the tab or the
 	// browser connection was lost.
@@ -616,31 +668,58 @@ func configuredAccount(ctx context.Context, gcloudPath string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// execute prepares Chrome and the hand-off, runs gcloud and drives the tab.
+// execute prepares Chrome and runs the logins of the run one after the other
+// in it. A login follows only one that gcloud ended with exit code 0, and the
+// run ends with the code of the last login it ran. Each login gets its own
+// summary line; the line of the last one tells what became of Chrome.
 func (r *run) execute(ctx context.Context, gcloudPath string, signalled func() bool, sig func() os.Signal) int {
-	env, urlCh, closeSrv, ok := r.prepare(ctx)
-	defer closeSrv()
-	if !ok && ctx.Err() != nil {
-		r.summary("not used")
-		if signalled() {
-			return exitInterrupt
+	r.prepare(ctx)
+	logins := r.cfg.logins()
+	for i, l := range logins {
+		if len(logins) > 1 {
+			r.p.Say("login %d of %d: %s", i+1, len(logins), l.name)
 		}
-		r.p.Say("timeout before gcloud started")
-		return exitFail
+		code, gcloudCode, after := r.login(ctx, gcloudPath, l, signalled, sig)
+		if gcloudCode != 0 || i == len(logins)-1 {
+			r.summary(r.chromeStep(gcloudCode))
+			if after != "" {
+				r.p.Say("%s", after)
+			}
+			return code
+		}
+		r.summary(r.betweenLogins())
+		r.nextLogin()
 	}
+	// Every iteration returns at the last login.
+	return exitFail
+}
 
-	cmd := exec.Command(gcloudPath, r.cfg.gcloudArgs...)
+// login runs one gcloud command with the hand-off to this run, drives the tab
+// of the URL it hands over, and returns the run's exit code together with
+// gcloud's own exit code, which is -1 when the login did not end with gcloud's
+// exit. It prints why a login ended early, but not the summary; a line that
+// belongs after the summary is returned as after.
+func (r *run) login(ctx context.Context, gcloudPath string, l login, signalled func() bool, sig func() os.Signal) (code, gcloudCode int, after string) {
+	env, urlCh, closeSrv := r.listen(ctx, l)
+	defer closeSrv()
+
+	cmd := exec.Command(gcloudPath, l.args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = env
 	// gcloud stays in this program's process group, the terminal's foreground
 	// group: it reads the terminal, and the terminal sends it Ctrl-C itself.
 	// It is watched for its exit without being reaped, so that its id stays
 	// its own while stopChild may still signal it.
-	gcloud, err := proc.StartChild(cmd)
-	if err != nil {
+	gcloud, err := r.startGcloud(ctx, cmd)
+	switch {
+	case err == nil:
+	case ctx.Err() != nil && signalled():
+		return exitInterrupt, -1, "interrupted"
+	case ctx.Err() != nil:
+		return exitFail, -1, "timeout before gcloud started"
+	default:
 		r.p.Say("cannot start gcloud: %v", err)
-		r.summary(r.chromeStep(-1))
-		return exitFail
+		return exitFail, -1, ""
 	}
 	// wctx ends on a signal, at the overall deadline and when gcloud exits;
 	// the tab work runs on it. It ends in the same goroutine that sees gcloud
@@ -733,7 +812,7 @@ wait:
 	}
 
 	// gcloudCode is set only when the run ended with gcloud's exit.
-	code, gcloudCode := exitFail, -1
+	code, gcloudCode = exitFail, -1
 	switch {
 	case lost, stuck:
 	case signalled():
@@ -747,8 +826,21 @@ wait:
 		}
 		gcloudCode = code
 	}
-	r.summary(r.chromeStep(gcloudCode))
-	return code
+	return code, gcloudCode, ""
+}
+
+// startGcloud starts gcloud unless ctx has ended, whether that happened while
+// Chrome was prepared or while an earlier login ended. Like startIfLive, the
+// check and the start hold live, so that a signal whose cancellation has run
+// never meets a gcloud started after it, which the terminal's Ctrl-C did not
+// reach.
+func (r *run) startGcloud(ctx context.Context, cmd *exec.Cmd) (*proc.Child, error) {
+	r.live.Lock()
+	defer r.live.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return proc.StartChild(cmd)
 }
 
 // noteLateLoss reads a loss of the tab that was reported while the wait loop
@@ -785,34 +877,32 @@ const browserEnv = "BROWSER"
 //     open side that gcloud starts reads the socket path from the latter.
 var runEnv = []string{"PATH", "HOME", "TMPDIR", browserEnv, handoff.EnvSocket}
 
-// prepare finds or starts Chrome and opens the hand-off socket. It returns the
-// environment for gcloud and the channel of guarded URLs. When anything fails
-// it prints why, leaves no Chrome of its own running and returns the plain
-// environment, so that gcloud logs in through its configured browser; ok is then
-// false.
-func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL, closeSrv func(), ok bool) {
-	// Without the override gcloud sees the user's own environment, including
-	// any BROWSER the user set.
-	plain := withoutKeys(os.Environ(), handoff.EnvSocket)
-	closeSrv = func() {}
-	fallback := func(reason string) ([]string, chan *authurl.URL, func(), bool) {
-		if ctx.Err() == nil {
-			r.p.Say("%s; gcloud will use its configured browser", reason)
-		}
-		return plain, nil, closeSrv, false
+// fallback prints why gcloud logs in without this run's browser, unless the
+// run has ended.
+func (r *run) fallback(ctx context.Context, reason string) {
+	if ctx.Err() == nil {
+		r.p.Say("%s; gcloud will use its configured browser", reason)
 	}
+}
 
+// prepare finds or starts Chrome, once for all the logins of the run. When
+// anything fails it prints why and leaves r.browser nil, so that every login
+// runs gcloud with its configured browser.
+func (r *run) prepare(ctx context.Context) {
 	self, err := os.Executable()
 	if err == nil {
 		self, err = filepath.EvalSymlinks(self)
 	}
 	if err != nil {
-		return fallback(fmt.Sprintf("cannot find the program path: %v", err))
+		r.fallback(ctx, fmt.Sprintf("cannot find the program path: %v", err))
+		return
 	}
 	browserValue, err := chrome.BrowserValue(self)
 	if err != nil {
-		return fallback(err.Error())
+		r.fallback(ctx, err.Error())
+		return
 	}
+	r.browserValue = browserValue
 
 	b, err := chrome.Ensure(ctx, chrome.Config{
 		Binary:           r.cfg.chromeBin,
@@ -823,7 +913,8 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		Headless:         r.cfg.headless,
 	})
 	if err != nil {
-		return fallback("Chrome not used: " + err.Error())
+		r.fallback(ctx, "Chrome not used: "+err.Error())
+		return
 	}
 	r.browser = b
 	r.headless = browserHeadless(b)
@@ -856,11 +947,38 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 	if r.headless && !b.HeadfulUserAgent() {
 		r.p.Say("the headless Chrome reports itself as HeadlessChrome, so Google serves it the lite sign-in pages without 2-Step Verification, and gcloud may ask to confirm that login again; if it was already running, quit it before the next run")
 	}
+}
 
+// errOtherClient reports a URL of the other OAuth client than the one the
+// login's gcloud command asks for.
+var errOtherClient = errors.New("its client_id is not the one this gcloud command asks for")
+
+// listen opens the hand-off socket of one login: each gcloud command hands its
+// URL over through a socket of its own, which takes one URL. It returns the
+// environment for gcloud and the channel of guarded URLs, which accepts only a
+// URL of the client the login asks for. Without a browser, or when the socket
+// cannot be opened, it returns the plain environment and no channel, so that
+// gcloud logs in through its configured browser; a failed socket also undoes
+// the browser as prepare would, so that later logins run plain as well.
+func (r *run) listen(ctx context.Context, l login) (env []string, urls chan *authurl.URL, closeSrv func()) {
+	// Without the override gcloud sees the user's own environment, including
+	// any BROWSER the user set.
+	plain := withoutKeys(os.Environ(), handoff.EnvSocket)
+	closeSrv = func() {}
+	switch {
+	case r.browser == nil:
+		return plain, nil, closeSrv
+	case r.browser.Ended() || r.browser.Context().Err() != nil:
+		// The Chrome of an earlier login exited, or its DevTools connection
+		// ended: no tab could be opened for this login.
+		r.fallback(ctx, "Chrome is gone")
+		return plain, nil, closeSrv
+	}
 	srv, err := handoff.Listen()
 	if err != nil {
 		r.releaseBrowser()
-		return fallback("cannot open the hand-off socket: " + err.Error())
+		r.fallback(ctx, "cannot open the hand-off socket: "+err.Error())
+		return plain, nil, closeSrv
 	}
 	urls = make(chan *authurl.URL, 1)
 	go func() {
@@ -868,6 +986,9 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 			// This guard is the one that counts: the URL came through a
 			// socket, not from the parent's own process.
 			u, err := authurl.Parse(raw)
+			if err == nil && l.clientID != "" && u.ClientID() != l.clientID {
+				err = errOtherClient
+			}
 			if err != nil {
 				r.p.Say("refused the URL from gcloud: %s; gcloud falls back to the default browser", err.Error())
 				return nil
@@ -878,8 +999,50 @@ func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL
 		})
 	}()
 	closeSrv = func() { _ = srv.Close() }
-	env = append(withoutKeys(plain, browserEnv), browserEnv+"="+browserValue, handoff.EnvSocket+"="+srv.Path())
-	return env, urls, closeSrv, true
+	env = append(withoutKeys(plain, browserEnv), browserEnv+"="+r.browserValue, handoff.EnvSocket+"="+srv.Path())
+	return env, urls, closeSrv
+}
+
+// betweenLogins ends the current login when another one follows, after gcloud
+// exited with code 0, and returns the Chrome part of the login's summary.
+// Chrome stays for the next login. The login tab is closed as chromeStep closes
+// the tab of a Chrome that was already running at the end of a run: when it
+// reached gcloud's listener or Chrome runs headless, so that nobody can use it;
+// otherwise it stays open, for the human to see where the login stopped.
+func (r *run) betweenLogins() string {
+	const kept = "kept for the next login"
+	switch {
+	case r.browser == nil:
+		return "not used"
+	case r.tabID == "" && r.tabUnknown:
+		return kept + "; a tab may be open"
+	case r.tabID == "":
+		return kept + "; no tab opened"
+	case r.tabLost && !r.headless:
+		return kept + "; the login tab was closed"
+	case !r.reached.Load() && !r.headless:
+		return kept + "; tab left open"
+	}
+	if err := r.browser.CloseTab(context.Background(), r.tabID); err != nil {
+		return kept + "; " + err.Error()
+	}
+	return kept + "; tab closed"
+}
+
+// nextLogin clears what the run holds about the login that ended, so that the
+// next login starts as the first one did: no tab, no driver result, and no
+// tab seen at gcloud's listener, which would otherwise keep a headless run
+// waiting on a hand-over until the timeout. It must run after the login's
+// goroutines are done, when nothing sends on driven or lost any more. The
+// password is left as it is: openTab takes it for the first URL the run
+// accepts, whether or not a tab is then opened for it, and keeps no copy, so a
+// later login gets it only when no earlier login had its URL accepted.
+func (r *run) nextLogin() {
+	r.tabID, r.tabUnknown, r.tab, r.tabLost = "", false, nil, false
+	r.result = flow.Result{}
+	r.reached.Store(false)
+	r.driven = make(chan flow.Result, 1)
+	r.lost = make(chan struct{}, 1)
 }
 
 // releaseBrowser undoes the Chrome part of prepare when a later step of prepare
