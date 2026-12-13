@@ -383,7 +383,9 @@ on a schedule. On macOS use a LaunchAgent rather than cron: a LaunchAgent
 runs in your login session, where `security` can read the login keychain,
 and a run whose time passed while the Mac slept starts once on wake.
 `examples/launchd` holds a script that reads the password from the keychain
-and a LaunchAgent that runs it at load, at every login and every three hours.
+and a LaunchAgent that runs it at load, at every login and every five hours,
+at 0, 5, 10, 15 and 20 o'clock: calendar times, because `StartInterval`
+skips a run whose time passes while the Mac sleeps.
 The script passes `--adc`, so that each run renews the application default
 credentials too (see "Application default credentials"); drop the flag for
 the CLI's login alone.
